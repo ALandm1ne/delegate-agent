@@ -12,7 +12,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
 import signal
 import subprocess
@@ -461,7 +461,7 @@ def read_spec(spec_file: str) -> str:
 
 
 def _is_windows_batch_shim(executable: str) -> bool:
-    return Path(executable).suffix.lower() in (".cmd", ".bat")
+    return PureWindowsPath(executable).suffix.lower() in (".cmd", ".bat")
 
 
 def _trusted_path_dirs(path_env: str | None = None) -> list[Path]:
@@ -544,9 +544,17 @@ def resolve_binary(
     return None
 
 
-def validate_argv_for_executable(executable: str, cmd: list[str], *, backend: str, spec_text: str) -> None:
+def validate_argv_for_executable(
+    executable: str,
+    cmd: list[str],
+    *,
+    backend: str,
+    spec_text: str,
+    is_windows: bool | None = None,
+) -> None:
     """Enforce platform/shim safety on final argv before spawn."""
-    if os.name == "nt" and backend == "antigravity":
+    on_windows = (os.name == "nt") if is_windows is None else is_windows
+    if on_windows and backend == "antigravity":
         if len(spec_text) > WINDOWS_MAX_ARGV_SPEC_CHARS:
             raise GuardrailError(
                 f"Execution Spec is too large ({len(spec_text)} chars) to pass via Antigravity "
@@ -560,7 +568,7 @@ def validate_argv_for_executable(executable: str, cmd: list[str], *, backend: st
                 "point --binary to a native agy.exe executable."
             )
 
-    if os.name == "nt" and _is_windows_batch_shim(executable):
+    if on_windows and _is_windows_batch_shim(executable):
         for arg in cmd[1:]:
             if WINDOWS_CMD_UNSAFE_RE.search(arg):
                 raise GuardrailError(

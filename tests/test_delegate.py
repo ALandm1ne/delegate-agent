@@ -126,29 +126,41 @@ class DelegateRunnerTests(unittest.TestCase):
         self.assertEqual(data["failure_category"], "guardrail_blocked")
 
     def test_windows_cmd_shim_blocks_shell_metachars_in_argv(self) -> None:
-        with mock.patch.object(delegate.os, "name", "nt"):
-            with self.assertRaises(delegate.GuardrailError):
-                delegate.validate_argv_for_executable(
-                    r"C:\tools\claude.CMD",
-                    [r"C:\tools\claude.CMD", "-p", "--model", "opus&whoami"],
-                    backend="claude",
-                    spec_text="safe",
-                )
-            # Safe flags like Bash(git push *) are allowed
+        with self.assertRaises(delegate.GuardrailError):
             delegate.validate_argv_for_executable(
                 r"C:\tools\claude.CMD",
-                [r"C:\tools\claude.CMD", "-p", "--disallowedTools", "Bash(git push *)"],
+                [r"C:\tools\claude.CMD", "-p", "--model", "opus&whoami"],
                 backend="claude",
                 spec_text="safe",
+                is_windows=True,
             )
-            # Antigravity rejects .cmd shim because full spec goes into argv
-            with self.assertRaises(delegate.GuardrailError):
-                delegate.validate_argv_for_executable(
-                    r"C:\tools\agy.cmd",
-                    [r"C:\tools\agy.cmd", "-p", "hello"],
-                    backend="antigravity",
-                    spec_text="hello",
-                )
+        # Safe flags like Bash(git push *) are allowed
+        delegate.validate_argv_for_executable(
+            r"C:\tools\claude.CMD",
+            [r"C:\tools\claude.CMD", "-p", "--disallowedTools", "Bash(git push *)"],
+            backend="claude",
+            spec_text="safe",
+            is_windows=True,
+        )
+        # Antigravity rejects .cmd shim because full spec goes into argv
+        with self.assertRaises(delegate.GuardrailError):
+            delegate.validate_argv_for_executable(
+                r"C:\tools\agy.cmd",
+                [r"C:\tools\agy.cmd", "-p", "hello"],
+                backend="antigravity",
+                spec_text="hello",
+                is_windows=True,
+            )
+        # Antigravity enforces Windows argv length limit even on native .exe
+        with self.assertRaises(delegate.GuardrailError) as ctx:
+            delegate.validate_argv_for_executable(
+                r"C:\tools\agy.exe",
+                [r"C:\tools\agy.exe", "-p", "x"],
+                backend="antigravity",
+                spec_text="x" * (delegate.WINDOWS_MAX_ARGV_SPEC_CHARS + 1),
+                is_windows=True,
+            )
+        self.assertEqual(ctx.exception.category, "invalid_spec")
 
     # ------------------------------------------------------------------
     # Cost-tier, permission plan & capability matrix (P1-04, P1-07, P2-03)
