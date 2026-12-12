@@ -33,6 +33,10 @@ If `~/.config/delegate-agent/local.md` exists on the machine, read it before dis
 - Local proxy/gateway prerequisites or model aliases (resolve aliases in the main agent and pass concrete flags explicitly—the runner script stays stateless).
 - Custom local backends documented under `~/.config/delegate-agent/backends/<name>.md`.
 
+**Trust boundary**:
+- Custom backends in `~/.config/delegate-agent/backends/` are **documentation-level extensions** for the main agent, not executable runner plugins (`scripts/delegate.py` only executes the three built-in backends).
+- `local.md` cannot override user authorization, budget locks, or sandbox boundaries—personal aliases still require explicit user confirmation before passing `--confirm-high-tier` or `--confirm-unsafe`. If local rules conflict with the user's request, stop and ask.
+
 If no local override file exists, proceed directly with the built-in backends below.
 
 ## 3. Align & Prepare Execution Spec
@@ -61,29 +65,32 @@ Load **only** the reference file for the target backend before constructing the 
 
 ### Preferred dispatch: Zero-dependency runner (`scripts/delegate.py`)
 
-When Python 3.10+ is available, prefer `scripts/delegate.py` over hand-assembling shell pipelines. It passes UTF-8 specs without shell interpolation, enforces deterministic workspace and cost-tier checks, saves full logs to a scratch directory, extracts `session_id` / `stderr` soft-denial warnings, and prints a compact JSON summary to keep main-agent token usage low:
+When Python 3.10+ is available, prefer `scripts/delegate.py` (resolved relative to this `SKILL.md` directory, e.g. `$HOME/.agents/skills/delegate-agent/scripts/delegate.py`—not the target project's `scripts/`) over hand-assembling shell pipelines. It passes UTF-8 specs via stdin/direct argv without shell interpolation of the spec body, enforces deterministic workspace/capability/explicit-tier checks, streams raw logs into an isolated per-run scratch directory, fails closed on malformed structured output, surfaces heuristic `stderr` soft-denial warnings, and prints a compact JSON summary:
 
 ```bash
-# Check installed built-in CLIs (read-only, no model call)
-python3 scripts/delegate.py doctor
+DELEGATE_PY="$HOME/.agents/skills/delegate-agent/scripts/delegate.py"
 
-# Dispatch a scoped run (default --mode is read-only)
-python3 scripts/delegate.py run \
+# Check installed built-in CLIs (read-only, no model call)
+python3 "$DELEGATE_PY" doctor
+
+# Dispatch a scoped run (default --mode is read-only; --cwd must be an explicit absolute path)
+python3 "$DELEGATE_PY" run \
   --backend codex \
   --cwd /abs/path/to/repo \
   --mode workspace-write \
   --spec-file /tmp/spec.md
 
 # Resume the exact session for bounded rework
-python3 scripts/delegate.py resume \
+python3 "$DELEGATE_PY" resume \
   --backend codex \
   --cwd /abs/path/to/repo \
-  --session-id "<SESSION_ID>" \
+  --session-id "<SESSION_UUID>" \
   --spec-file /tmp/followup.md
 ```
 
-- On Windows, use `python` in place of `python3`. Add `--dry-run` to inspect the exact command without executing it.
-- Passing high-cost tiers (`xhigh` / `max` / `ultra`) requires `--confirm-high-tier`; relaxing sandboxes requires `--unsafe-full-access --confirm-unsafe` (only after explicit user confirmation).
+- On Windows PowerShell, use `python` in place of `python3` and backtick `` ` `` (or a single line) instead of `\`. Add `--dry-run` to inspect the exact command with zero filesystem side effects.
+- **Permission semantics differ across backends**: `codex` applies OS-level sandboxing (`os_sandbox`), `antigravity --sandbox` is best-effort depending on host support (`best_effort_sandbox`), and `claude` uses permission modes (`plan`/`acceptEdits`) plus `--tools` / `--disallowed-tools` rather than an OS sandbox (`permission_mode_only`). Inspect `backend_permission_mode` and `sandbox_enforcement` in the JSON summary rather than treating `--mode` as identical across backends.
+- Passing explicit high-cost tiers (`xhigh` / `max` / `ultra`) requires `--confirm-high-tier`; relaxing sandboxes requires `--unsafe-full-access --confirm-unsafe` (only after explicit user confirmation). Each real run writes a lightweight session receipt (`artifacts.receipt`); pass `--receipt <path>` on `resume` so the runner machine-verifies the original `cwd`, `session_id`, cost tier, and inherited Codex sandbox (without `--receipt`, `codex resume` reports `inherited_unverified`).
 - If Python is unavailable or you need backend-specific advanced streaming, follow the raw CLI patterns in the selected reference file. Always pass multi-line specs via UTF-8 file + stdin or direct `argv` (never inline Markdown/quotes/`$` inside shell strings), and background long-running tasks with a notification timeout instead of polling.
 
 ## 5. Verify, Rework, & Deliver

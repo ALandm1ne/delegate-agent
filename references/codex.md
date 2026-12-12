@@ -32,16 +32,20 @@ Always bind the target directory explicitly via `-C "<abs_working_dir>"`:
 
 ## 4. Preferred Launch (`scripts/delegate.py`)
 
+Resolve `scripts/delegate.py` relative to the installed `delegate-agent` skill directory (not the target repo):
+
 ```bash
-# Initial run
-python3 scripts/delegate.py run \
+DELEGATE_PY="$HOME/.agents/skills/delegate-agent/scripts/delegate.py"
+
+# Initial run (runner passes --json for structured thread_id/error capture plus -o for final prose)
+python3 "$DELEGATE_PY" run \
   --backend codex \
   --cwd /abs/path/to/repo \
   --mode workspace-write \
   --spec-file /tmp/codex-spec.md
 
 # With user-confirmed high reasoning tier
-python3 scripts/delegate.py run \
+python3 "$DELEGATE_PY" run \
   --backend codex \
   --cwd /abs/path/to/repo \
   --mode workspace-write \
@@ -50,15 +54,16 @@ python3 scripts/delegate.py run \
   --confirm-high-tier \
   --spec-file /tmp/codex-spec.md
 
-# Multi-turn rework using the returned session_id
-python3 scripts/delegate.py resume \
+# Multi-turn rework using the returned UUID session_id (pass --receipt to verify inherited cwd/sandbox/tier)
+python3 "$DELEGATE_PY" resume \
   --backend codex \
   --cwd /abs/path/to/repo \
   --session-id "<SESSION_UUID>" \
+  --receipt "<PRIOR_RECEIPT_JSON>" \
   --spec-file /tmp/codex-followup.md
 ```
 
-(On Windows PowerShell, replace `python3` with `python`.)
+(On Windows PowerShell, use `python` and put the command on one line or use backtick `` ` `` for line continuation. Note that `--worktree` on Codex takes no custom name, and `resume` requires an explicit UUID—flag-like values such as `--last` are rejected.)
 
 ## 5. Raw CLI Patterns (Fallback Without Runner)
 
@@ -86,7 +91,7 @@ Get-Content -Raw -Encoding UTF8 "<scratch_dir>/codex-followup.md" |
   codex exec resume "<SESSION_UUID>" -o "<scratch_dir>/codex-last.md" -
 ```
 
-- Do **not** pass `--json` unless you specifically need to parse the JSONL event stream; read `<scratch_dir>/codex-last.md` for Codex's final message, and use `--output-schema "<schema.json>"` only when strict JSON output is required.
+- For **manual/raw CLI** calls, omit `--json` if you only want clean human logs and read `<scratch_dir>/codex-last.md`; `scripts/delegate.py` passes `--json` automatically so it can parse `thread.started`, `turn.completed`, and `turn.failed` JSONL events reliably while keeping raw logs out of main-agent context.
 - Prefer an explicit `<SESSION_UUID>` over `--last` so parallel or manual user sessions in the same repository are never mixed up.
-- `codex exec resume` reuses the original session's workspace and sandbox; if `-C` or `-s` must change, start a fresh `codex exec` session instead.
+- `codex exec resume` reuses the original session's workspace and sandbox (`inherited_unverified` in runner summary); if `-C` or `-s` must change, start a fresh `codex exec` session instead.
 - Background long-running tasks with a notification timeout (e.g., `300`–`600` seconds) instead of polling in a loop.

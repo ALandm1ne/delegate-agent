@@ -5,12 +5,13 @@ Use this reference when delegating tasks to the local Claude Code CLI (`claude` 
 ## 1. Permission & Workspace Controls
 
 - Run from the target project's absolute directory (`cwd`) so Claude Code resolves project context and confines workspace edits accurately. Note that `-p` skips the interactive trust dialog—only run in user-authorized project directories.
-- Always pair `-p` with `--permission-prompts none` so unattended runs fail closed instead of hanging on an unanswered interactive permission prompt:
+- **Isolation note**: `--permission-mode plan` / `acceptEdits` enforces Claude Code's permission policy (`permission_mode_only`), not an OS-level filesystem sandbox.
+- Always pair `-p` with `--permission-prompts none` (requires Claude Code `v2.1.259+`) so unattended runs fail closed instead of hanging on an unanswered interactive permission prompt:
   - **Read-only review / architecture audit (default)**:
     `--permission-mode plan --permission-prompts none`
   - **Scoped file edits (default for coding)**:
     `--permission-mode acceptEdits --permission-prompts none`
-    - Restrict shell/tool surface explicitly with `--allowedTools` / `--disallowedTools` when appropriate (for example `--allowedTools "Read Edit Bash(pytest *)"` or `--disallowedTools "Bash(git push *)"`).
+    - **Tool availability vs. auto-allow rules**: Use `--tools` to restrict which built-in tools are *available* at all (e.g. `--tools "Read,Grep,Glob"` or `--tools ""` for none). Use `--allowedTools` / `--disallowedTools` for permission allow/deny rules (e.g. `--disallowedTools "Bash(git push *)"`). Do not mistake `--allowedTools` for a tool-availability allowlist.
     - Add `--add-dir "<extra_dir>"` only for explicitly authorized additional directories.
     - Add `-w "<branch_or_slug>"` (`--worktree`) to isolate modifications in a dedicated Git worktree.
 - **Restricted flags**: Never pass `--dangerously-skip-permissions` or `--permission-mode bypassPermissions` without explicit user authorization for that run.
@@ -25,25 +26,30 @@ Use this reference when delegating tasks to the local Claude Code CLI (`claude` 
 
 ## 3. Preferred Launch (`scripts/delegate.py`)
 
+Resolve `scripts/delegate.py` relative to the installed `delegate-agent` skill directory (not the target repo):
+
 ```bash
+DELEGATE_PY="$HOME/.agents/skills/delegate-agent/scripts/delegate.py"
+
 # Initial run
-python3 scripts/delegate.py run \
+python3 "$DELEGATE_PY" run \
   --backend claude \
   --cwd /abs/path/to/repo \
   --mode workspace-write \
   --spec-file /tmp/claude-spec.md
 
 # With tool restrictions and isolated worktree
-python3 scripts/delegate.py run \
+python3 "$DELEGATE_PY" run \
   --backend claude \
   --cwd /abs/path/to/repo \
   --mode workspace-write \
   --worktree feat-refactor \
+  --tools "Read,Edit,Write,Bash" \
   --disallowed-tools "Bash(git push *)" \
   --spec-file /tmp/claude-spec.md
 
 # Stateful rework using the returned session_id
-python3 scripts/delegate.py resume \
+python3 "$DELEGATE_PY" resume \
   --backend claude \
   --cwd /abs/path/to/repo \
   --mode workspace-write \
@@ -51,7 +57,7 @@ python3 scripts/delegate.py resume \
   --spec-file /tmp/claude-followup.md
 ```
 
-(On Windows PowerShell, replace `python3` with `python`. Pass `--fork-session` on `resume` if you want to keep the prior checkpoint intact while branching a retry.)
+(On Windows PowerShell, use `python` and backtick `` ` `` or a single line. Pass `--fork-session` on `resume` only if you want to branch a retry without modifying the prior checkpoint. Note: `claude --effort` supports `low`, `medium`, `high`, `xhigh`, `max`—not `ultra`.)
 
 ## 4. Raw CLI Patterns (Fallback Without Runner)
 

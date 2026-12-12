@@ -13,7 +13,7 @@ A lightweight, **single-entry, guardrail-first Agent Skill** with an optional **
 
 - **Single-entry & token-efficient**: Unlike multi-skill packs that register one skill per backend (or dump verbose JSON/JSONL transcripts back into chat), `delegate-agent` keeps a single frontmatter entry in ambient context, loads only the target backend reference on demand, and returns a compact JSON summary with artifact paths.
 - **Bidirectional & client-neutral**: Works symmetrically across Codex, Claude Code, and Antigravity—not locked to one host plugin or one direction (e.g., Claude → Codex only).
-- **Deterministic cost & sandbox guardrails**: Prompt-only runbooks rely on model compliance alone. `scripts/delegate.py` enforces hard checks in code: defaults to `read-only`, blocks filesystem roots/`$HOME`, gates `xhigh`/`max`/`ultra` tiers (`--confirm-high-tier`) and sandbox relaxation (`--confirm-unsafe`), and surfaces silent exit-`0` `stderr` soft-denials.
+- **Deterministic pre-flight guardrails & fail-closed parsing**: Prompt-only runbooks rely on model compliance alone. `scripts/delegate.py` enforces hard checks in code: requires explicit absolute `--cwd` paths (blocking roots/`$HOME`/relative paths), resolves CLIs from trusted absolute `PATH` directories only (never implicit CWD), defaults to `read-only`, gates explicit `xhigh`/`max`/`ultra` tiers (`--confirm-high-tier`) and sandbox relaxation (`--confirm-unsafe`), isolates per-run scratch artifacts, fails closed on malformed structured output, and surfaces heuristic `stderr` soft-denial warnings.
 - **Native CLI over MCP or heavy daemons**: Inherits each CLI's existing authentication, sandbox, and Git worktree support with zero background daemons or deprecated MCP bridges.
 - **Public skill, private overrides**: Keep local proxies, personal model aliases, and internal CLIs in `~/.config/delegate-agent/` without forking the repo.
 
@@ -23,7 +23,7 @@ A lightweight, **single-entry, guardrail-first Agent Skill** with an optional **
 
 1. **Authorization & cost guardrails**: Discussion or setup never authorizes a model call. High-consumption reasoning tiers (`xhigh` / `max` / `ultra`) and relaxed sandboxes require explicit user confirmation. No silent model switching or automatic paid retries.
 2. **Progressive disclosure & low token overhead**: Only the `name` + `description` frontmatter stays in ambient context. When triggered, the main agent loads `SKILL.md` plus **only** the single target backend reference.
-3. **Deterministic execution & compact summaries (`scripts/delegate.py`)**: Instead of hand-writing shell pipelines and pulling huge JSON/JSONL logs back into context, the optional zero-dependency Python 3.10+ runner passes UTF-8 specs with zero shell interpolation, blocks unsafe directories (drive roots / `$HOME`), detects silent `stderr` soft-denials, extracts `session_id` / `conversation_id`, and returns a compact JSON summary with artifact paths.
+3. **Deterministic execution & compact summaries (`scripts/delegate.py`)**: Instead of hand-writing shell pipelines and pulling huge JSON/JSONL logs back into context, the optional zero-dependency Python 3.10+ runner passes UTF-8 specs via stdin/direct `argv` (keeping spec prose out of shell interpolation), blocks unsafe directories (relative paths, drive roots, `$HOME`), resolves binaries from trusted `PATH` directories only, terminates the full process tree on timeout, fails closed on broken structured envelopes, extracts `session_id` / `conversation_id`, and returns a compact JSON summary with isolated per-run artifact paths.
 4. **Stateful multi-turn rework**: When independent verification (`git diff`, tests, lints) finds bounded issues, resume the exact worker session by ID rather than starting from scratch.
 
 ## Repository Layout
@@ -52,7 +52,8 @@ delegate-agent/
 ### Option 1: Skills CLI (`npx skills`)
 
 ```bash
-npx skills add ALandm1ne/delegate-agent
+# Install into the current project, or add -g for cross-project global installation
+npx skills add ALandm1ne/delegate-agent -g
 ```
 
 ### Option 2: Direct `git clone` / Symlink
@@ -71,14 +72,18 @@ Common client skill paths:
 
 ## Runner Quickstart (`scripts/delegate.py`)
 
-`scripts/delegate.py` requires only Python 3.10+ (standard library only, no `pip install`).
+`scripts/delegate.py` requires only Python 3.10+ (standard library only, no `pip install`). Always reference `scripts/delegate.py` relative to your installed **skill directory** (e.g. `~/.agents/skills/delegate-agent/scripts/delegate.py`), while pointing `--cwd` to the **target project directory**.
+
+### macOS / Linux (POSIX)
 
 ```bash
-# 1. Read-only environment check (no model call, never reads credentials)
-python3 scripts/delegate.py doctor
+DELEGATE_PY="$HOME/.agents/skills/delegate-agent/scripts/delegate.py"
 
-# 2. Preview the exact sanitized command without executing
-python3 scripts/delegate.py run \
+# 1. Read-only environment check (no model call, never reads credentials)
+python3 "$DELEGATE_PY" doctor
+
+# 2. Preview the exact sanitized command without creating files or executing
+python3 "$DELEGATE_PY" run \
   --backend codex \
   --cwd /abs/path/to/repo \
   --mode workspace-write \
@@ -86,14 +91,14 @@ python3 scripts/delegate.py run \
   --dry-run
 
 # 3. Run a scoped delegation task (default --mode is read-only)
-python3 scripts/delegate.py run \
+python3 "$DELEGATE_PY" run \
   --backend claude \
   --cwd /abs/path/to/repo \
   --mode workspace-write \
   --spec-file /tmp/spec.md
 
 # 4. Resume the exact session for bounded rework
-python3 scripts/delegate.py resume \
+python3 "$DELEGATE_PY" resume \
   --backend claude \
   --cwd /abs/path/to/repo \
   --mode workspace-write \
@@ -101,45 +106,75 @@ python3 scripts/delegate.py resume \
   --spec-file /tmp/followup.md
 ```
 
-On Windows PowerShell, use `python` instead of `python3`.
+### Windows (PowerShell)
+
+```powershell
+$DelegatePy = "$env:USERPROFILE\.agents\skills\delegate-agent\scripts\delegate.py"
+
+python -B $DelegatePy doctor
+
+python -B $DelegatePy run `
+  --backend codex `
+  --cwd "D:\path\to\repo" `
+  --mode read-only `
+  --spec-file "$env:TEMP\spec.md" `
+  --dry-run
+```
+
+> **Note**: PowerShell uses backtick `` ` `` (not `\`) for line continuation. Passing UTF-8 specs via `--spec-file` avoids PowerShell 5.1 vs. PowerShell 7 pipeline encoding differences.
 
 ### Compact JSON Output
 
-Every `run` / `resume` invocation writes full raw logs to a scratch directory and prints a small, predictable JSON summary to `stdout`:
+Every `run` / `resume` invocation streams raw logs into an isolated per-run scratch subdirectory and prints a small, predictable JSON summary to `stdout`:
 
 ```json
 {
   "ok": true,
+  "run_id": "a1b2c3d4e5f6",
   "backend": "antigravity",
   "action": "run",
   "status": "completed_with_warnings",
   "failure_category": null,
   "exit_code": 0,
+  "process_tree_terminated": null,
   "session_id": "conv-1234",
   "cwd": "/abs/path/to/repo",
+  "resolved_binary": "/usr/local/bin/agy",
   "mode": "workspace-write",
+  "requested_mode": "workspace-write",
+  "backend_permission_mode": "accept-edits",
+  "unsafe_full_access": false,
+  "sandbox_enforcement": "best_effort_sandbox",
+  "receipt_verified": false,
   "duration_sec": 18.42,
   "soft_denied_warnings": [
     "WARN: Tool shell_exec was soft-denied because approval required in headless mode."
   ],
+  "error": null,
+  "usage": null,
   "final_message_preview": "...",
   "final_message_truncated": false,
   "artifacts": {
-    "scratch_dir": "/tmp/delegate-antigravity-...",
+    "scratch_dir": "/tmp/delegate-antigravity-a1b2c3d4e5f6-...",
     "final_message": "/tmp/delegate-antigravity-.../antigravity-final.md",
     "raw_stdout": "/tmp/delegate-antigravity-.../antigravity-stdout.json",
-    "raw_stderr": "/tmp/delegate-antigravity-.../antigravity-stderr.log"
+    "raw_stderr": "/tmp/delegate-antigravity-.../antigravity-stderr.log",
+    "receipt": "/tmp/delegate-antigravity-.../antigravity-receipt.json"
   }
 }
 ```
 
-### Deterministic Guardrails
+### Deterministic Guardrails & Known Boundaries
 
-- Rejects non-existent paths, filesystem/drive roots (`/`, `C:\`), and `$HOME` for `--cwd` and `--add-dir`.
-- Defaults to `--mode read-only` on `run`.
-- Blocks high-cost reasoning tiers (`xhigh`, `max`, `ultra`, or `*-xhigh`/`*-max`/`*-ultra` slugs) unless `--confirm-high-tier` is explicitly passed.
-- Blocks sandbox relaxation (`--unsafe-full-access`) unless `--confirm-unsafe` is explicitly passed.
-- Rejects unsupported flag combinations loudly (e.g., passing `--mode` or `--worktree` to `codex exec resume`, or `--worktree` to `antigravity`).
+- **Workspace & binary safety**: Rejects relative paths (`.`, `..`), non-existent paths, filesystem/drive/UNC roots (`/`, `C:\`), and `$HOME` for `--cwd` and `--add-dir`. Resolves executables from trusted absolute `PATH` entries only (never searches implicit CWD on Windows Python 3.10/3.11) and prefers native `.exe` over `.cmd`/`.bat` shims.
+- **Explicit-tier & permission gates**: Defaults to `--mode read-only` on `run`. Blocks explicit high-cost tiers (`xhigh`, `max`, `ultra`, or matching model suffixes) unless `--confirm-high-tier` is passed, and blocks `--unsafe-full-access` unless `--confirm-unsafe` is passed. Reports `requested_mode`, `backend_permission_mode`, `unsafe_full_access`, and `sandbox_enforcement` consistently in `dry-run` and final summaries.
+- **Per-backend capability & resume checks**: Validates supported `--effort` levels per backend (`ultra` is Codex-only), rejects flag-like `--session-id` values (enforcing strict UUIDs for `codex resume`), rejects `--fork-session` on `run`, and rejects named `--worktree` on Codex.
+- **Fail-closed parsing & artifact isolation**: `--dry-run` creates zero files/directories. Real runs allocate an isolated subdirectory per `run_id` so stale outputs are never reused. Malformed/empty JSON envelopes fail closed with `invalid_backend_output`.
+- **Known limitations**:
+  - Isolation strength varies by CLI: Codex uses OS sandboxing (`os_sandbox`), Antigravity `--sandbox` is best-effort (`best_effort_sandbox`), and Claude Code enforces permission modes (`permission_mode_only`) plus `--tools` / `--disallowed-tools`.
+  - `codex resume` inherits its original session's sandbox and model: pass `--receipt <artifacts.receipt>` on `resume` to machine-verify the original `cwd`, `session_id`, cost tier, and sandbox (without `--receipt`, summary reports `inherited_unverified`).
+  - On Windows, npm-installed CLIs (e.g. `claude.cmd`) run through a `.cmd` shim; the runner passes spec bodies via `stdin` and rejects shell metacharacters in CLI flags, and rejects passing Antigravity's `argv` spec through a `.cmd` shim or above 24,000 characters.
+  - `soft_denied_warnings` is a best-effort `stderr` heuristic; always verify `git diff` and tests independently.
 
 ## Local Overrides & Custom Backends
 
@@ -148,7 +183,14 @@ Keep machine-specific proxies, model aliases, and private CLIs out of Git by pla
 - `~/.config/delegate-agent/local.md` — personal model aliases, local proxy notes, and custom backend registry (see [examples/local.example.md](./examples/local.example.md)).
 - `~/.config/delegate-agent/backends/<name>.md` — reference doc for any additional CLI (see [references/_template.md](./references/_template.md)).
 
-The runner script itself stays stateless and never reads hidden config files; the main agent resolves any personal aliases from `local.md` and passes concrete flags explicitly.
+**Trust boundary**: Custom backends are documentation-level extensions for the main agent, not executable runner plugins (`scripts/delegate.py` only executes `codex`, `claude`, and `antigravity`). The runner stays stateless and never reads `local.md`; local aliases cannot bypass user confirmation gates.
+
+## Compatibility & Tested Versions
+
+- **Runner**: Python 3.10+ (standard library only; verified in CI on Ubuntu and Windows).
+- **Codex CLI**: tested against `0.170.0` (`codex exec --json -o`, `codex exec resume`).
+- **Claude Code CLI**: requires `v2.1.259+` for `--permission-prompts none` (tested against `2.1.332`).
+- **Antigravity CLI**: tested against `1.5.x` (`agy -p --output-format json --sandbox`).
 
 ## Running Tests
 

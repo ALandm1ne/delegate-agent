@@ -13,7 +13,7 @@
 
 - **单入口 + 极低 Token 开销**：相比按后端拆成多个独立 Skill（或把大段原始 JSON/JSONL 日志读回主对话），本仓库常驻仅占 1 条 frontmatter，触发后只按需读取 1 份目标后端手册，并由执行器只回传精简 JSON 摘要与日志路径。
 - **跨端双向可用**：在 Codex、Claude Code、Antigravity 之间对称工作，不绑定单一宿主插件，也不局限于“Claude → Codex”单向调用。
-- **代码层确定性成本与沙箱护栏**：纯提示词规范只能靠模型自觉遵守；`scripts/delegate.py` 把关键约束前移为确定性拦截——默认 `read-only`、拒绝盘符根目录与 `$HOME`、高消耗档位（`xhigh`/`max`/`ultra`）强制 `--confirm-high-tier`、放宽沙箱强制 `--confirm-unsafe`，并自动捕捉退出码为 `0` 但 `stderr` 静默软拒绝的工具告警。
+- **代码层确定性护栏与 Fail-Closed 解析**：纯提示词规范只能靠模型自觉遵守；`scripts/delegate.py` 把关键约束前移为确定性拦截——强制 `--cwd` 为显式绝对路径（拒绝相对路径、盘符根目录与 `$HOME`）、仅从受信任绝对 `PATH` 解析可执行文件（杜绝 Windows 当前目录劫持）、默认 `read-only`、显式高消耗档位（`xhigh`/`max`/`ultra`）强制 `--confirm-high-tier`、放宽沙箱强制 `--confirm-unsafe`、按次隔离产物目录、结构化输出解析失败时 fail-closed，并捕捉 `stderr` 里的启发式软拒绝告警。
 - **原生 CLI 优先，拒绝重型编排与 MCP 桥接**：直接复用各 CLI 既有认证、沙箱和 Git worktree，无需常驻守护进程，也不依赖已弃用的 MCP 封装层。
 - **公私分离的本地扩展**：把本机代理、个人模型别名和私有 CLI 放在 `~/.config/delegate-agent/`，无需 fork 公开仓库即可长期自用。
 
@@ -23,7 +23,7 @@
 
 1. **授权与成本护栏**：单纯讨论或配置绝不授权模型调用；升级到高消耗推理档位（`xhigh` / `max` / `ultra`）或放宽沙箱必须获得当次明确确认；禁止静默换模型或自动重试付费调用。
 2. **渐进披露与低 Token 消耗**：未触发时只常驻 `name` + `description`；触发后只读 `SKILL.md` 和目标后端那 1 份参考手册。
-3. **确定性护栏与精简摘要（`scripts/delegate.py`）**：零外部依赖（仅 Python 3.10+ 标准库）。通过无 shell 插值方式传递 UTF-8 Execution Spec，拦截磁盘根目录/`$HOME` 等危险工作区，自动识别 `stderr` 里的静默软拒绝警告并提取 `session_id` / `conversation_id`，只向主 Agent 输出精简 JSON 摘要，避免大日志污染上下文。
+3. **确定性护栏与精简摘要（`scripts/delegate.py`）**：零外部依赖（仅 Python 3.10+ 标准库）。通过 stdin 或直接 `argv` 传递 UTF-8 Execution Spec（避免正文进入 shell 插值），拦截相对路径/根目录/`$HOME`，仅从受信任 `PATH` 解析 CLI，超时自动清理整棵进程树，对损坏的结构化输出 fail-closed，提取 `session_id` / `conversation_id` 并按次隔离日志目录，只向主 Agent 输出精简 JSON 摘要。
 4. **有状态多轮返工**：主 Agent 独立核验 `git diff` 与测试后，如发现授权范围内的小缺陷，按显式 `session_id` 续接原会话返工，而非推倒重来。
 
 ## 目录结构
@@ -52,7 +52,8 @@ delegate-agent/
 ### 方式 1：Skills CLI（`npx skills`）
 
 ```bash
-npx skills add ALandm1ne/delegate-agent
+# 默认安装到当前项目；加 -g 可跨项目全局安装
+npx skills add ALandm1ne/delegate-agent -g
 ```
 
 ### 方式 2：直接 `git clone` 或软链接
@@ -71,14 +72,18 @@ git clone https://github.com/ALandm1ne/delegate-agent.git ~/.agents/skills/deleg
 
 ## 执行器快速上手（`scripts/delegate.py`）
 
-仅需 Python 3.10+，无需 `pip install` 任何依赖。
+仅需 Python 3.10+，无需 `pip install` 任何依赖。调用时请始终指向**已安装 Skill 目录**中的 `scripts/delegate.py`（如 `~/.agents/skills/delegate-agent/scripts/delegate.py`），而通过 `--cwd` 指向**目标项目目录**。
+
+### macOS / Linux（POSIX）
 
 ```bash
-# 1. 只读环境探测（不调用模型，不读取密钥）
-python3 scripts/delegate.py doctor
+DELEGATE_PY="$HOME/.agents/skills/delegate-agent/scripts/delegate.py"
 
-# 2. 仅校验并预览脱敏后的完整命令，不实际执行
-python3 scripts/delegate.py run \
+# 1. 只读环境探测（不调用模型，不读取密钥）
+python3 "$DELEGATE_PY" doctor
+
+# 2. 仅校验并预览脱敏后的完整命令（不创建任何目录或文件，不实际执行）
+python3 "$DELEGATE_PY" run \
   --backend codex \
   --cwd /abs/path/to/repo \
   --mode workspace-write \
@@ -86,14 +91,14 @@ python3 scripts/delegate.py run \
   --dry-run
 
 # 3. 发起受限委派任务（默认 --mode 为 read-only）
-python3 scripts/delegate.py run \
+python3 "$DELEGATE_PY" run \
   --backend claude \
   --cwd /abs/path/to/repo \
   --mode workspace-write \
   --spec-file /tmp/spec.md
 
 # 4. 按返回的 session_id 续接会话做局部返工
-python3 scripts/delegate.py resume \
+python3 "$DELEGATE_PY" resume \
   --backend claude \
   --cwd /abs/path/to/repo \
   --mode workspace-write \
@@ -101,15 +106,75 @@ python3 scripts/delegate.py resume \
   --spec-file /tmp/followup.md
 ```
 
-在 Windows PowerShell 中将 `python3` 替换为 `python`。
+### Windows（PowerShell）
 
-### 确定性安全护栏
+```powershell
+$DelegatePy = "$env:USERPROFILE\.agents\skills\delegate-agent\scripts\delegate.py"
 
-- 拒绝不存在的目录、文件系统/盘符根目录（`/`、`C:\`）以及用户主目录 `$HOME`。
-- `run` 默认锁定 `--mode read-only`。
-- 传入高消耗档位（`xhigh` / `max` / `ultra` 或对应后缀模型名）时必须显式附加 `--confirm-high-tier`。
-- 传入放宽沙箱（`--unsafe-full-access`）时必须显式附加 `--confirm-unsafe`。
-- 明确报错拦截无效组合（例如对 `codex resume` 修改沙箱/工作区，或对 `antigravity` 传入不支持的 `--worktree`）。
+python -B $DelegatePy doctor
+
+python -B $DelegatePy run `
+  --backend codex `
+  --cwd "D:\path\to\repo" `
+  --mode read-only `
+  --spec-file "$env:TEMP\spec.md" `
+  --dry-run
+```
+
+> **提示**：PowerShell 使用反引号 `` ` ``（而非 `\`）进行多行续行。通过 `--spec-file` 传入 UTF-8 文件可避免 Windows PowerShell 5.1 与 PowerShell 7 之间的管道编码差异。
+
+### 精简 JSON 摘要输出
+
+每次 `run` / `resume` 会将完整原始日志流式写入按次隔离的 scratch 子目录，并仅向 `stdout` 打印一份结构稳定的精简 JSON 摘要：
+
+```json
+{
+  "ok": true,
+  "run_id": "a1b2c3d4e5f6",
+  "backend": "antigravity",
+  "action": "run",
+  "status": "completed_with_warnings",
+  "failure_category": null,
+  "exit_code": 0,
+  "process_tree_terminated": null,
+  "session_id": "conv-1234",
+  "cwd": "/abs/path/to/repo",
+  "resolved_binary": "/usr/local/bin/agy",
+  "mode": "workspace-write",
+  "requested_mode": "workspace-write",
+  "backend_permission_mode": "accept-edits",
+  "unsafe_full_access": false,
+  "sandbox_enforcement": "best_effort_sandbox",
+  "receipt_verified": false,
+  "duration_sec": 18.42,
+  "soft_denied_warnings": [
+    "WARN: Tool shell_exec was soft-denied because approval required in headless mode."
+  ],
+  "error": null,
+  "usage": null,
+  "final_message_preview": "...",
+  "final_message_truncated": false,
+  "artifacts": {
+    "scratch_dir": "/tmp/delegate-antigravity-a1b2c3d4e5f6-...",
+    "final_message": "/tmp/delegate-antigravity-.../antigravity-final.md",
+    "raw_stdout": "/tmp/delegate-antigravity-.../antigravity-stdout.json",
+    "raw_stderr": "/tmp/delegate-antigravity-.../antigravity-stderr.log",
+    "receipt": "/tmp/delegate-antigravity-.../antigravity-receipt.json"
+  }
+}
+```
+
+### 确定性护栏与已知边界
+
+- **工作区与可执行文件安全**：`--cwd` 与 `--add-dir` 必须为存在的显式绝对路径，拒绝相对路径（`.`、`..`）、文件系统/盘符/UNC 根目录及 `$HOME`。仅从受信任的绝对 `PATH` 目录解析可执行文件（避免 Windows Python 3.10/3.11 隐式搜索当前目录），并优先选择原生 `.exe`。
+- **显式档位与权限门禁**：`run` 默认 `--mode read-only`；显式高消耗档位（`xhigh` / `max` / `ultra` 及对应后缀）强制 `--confirm-high-tier`；`--unsafe-full-access` 强制 `--confirm-unsafe`；`dry-run` 与实际摘要共用同一份权限计划（包含 `requested_mode`、`backend_permission_mode`、`unsafe_full_access`、`sandbox_enforcement`）。
+- **后端能力矩阵与续接校验**：按后端校验 `--effort` 枚举（`ultra` 仅 Codex 支持）；拒绝 `-` 开头的 `--session-id`（`codex resume` 强制严格 UUID，防止 `--last` 注入）；拒绝在 `run` 上误传 `--fork-session` 或对 Codex 传入带名称的 `--worktree`。
+- **Fail-Closed 解析与产物隔离**：`--dry-run` 与 `cli_not_found` 不创建任何目录或文件；真实运行按 `run_id` 创建独立子目录，防止复读旧产物；JSON 输出损坏或缺失关键字段时 fail-closed 返回 `invalid_backend_output`。
+- **已知限制**：
+  - 三个 CLI 的隔离强度不同：Codex 提供操作系统级沙箱（`os_sandbox`），Antigravity `--sandbox` 取决于宿主支持（`best_effort_sandbox`），Claude Code 依靠权限模式（`permission_mode_only`）与 `--tools` / `--disallowed-tools` 限制工具面。
+  - `codex resume` 继承原会话沙箱与模型：续接时传入上次返回的 `--receipt <artifacts.receipt>` 即可机器核验原 `cwd`、`session_id`、高成本档位与沙箱状态（未传 `--receipt` 时摘要诚实标为 `inherited_unverified`）。
+  - Windows 下通过 npm 安装的 CLI（如 `claude.cmd`）属于 `.cmd` shim：执行器通过 `stdin` 传递 spec 正文并拦截 CLI 参数中的 shell 元字符；对需要通过 `argv` 传参的 Antigravity，执行器拒绝 `.cmd` shim 以及超过 24,000 字符的超长 spec。
+  - `soft_denied_warnings` 属于 `stderr` 启发式提取，不能替代主 Agent 的独立 `git diff` 与测试验收。
 
 ## 本机私有偏好与自定义后端
 
@@ -118,7 +183,14 @@ python3 scripts/delegate.py resume \
 - `~/.config/delegate-agent/local.md`：记录本机代理前提、个人模型别名和自定义后端入口（参考 [examples/local.example.md](./examples/local.example.md)）。
 - `~/.config/delegate-agent/backends/<name>.md`：为自定义或小众 CLI 编写参考手册（参考 [references/_template.md](./references/_template.md)）。
 
-`scripts/delegate.py` 本身保持完全无状态，不隐式读取本地配置文件；主 Agent 查阅 `local.md` 后将解析出的具体参数显式传入脚本。
+**信任边界**：自定义后端属于面向主 Agent 的**文档级扩展**，而非执行器插件（`scripts/delegate.py` 仅直接执行内置的 `codex`、`claude`、`antigravity`）。执行器保持无状态且不读取 `local.md`；本地别名不能绕过用户授权确认门禁。
+
+## 兼容性与已验证版本
+
+- **执行器**：Python 3.10+（纯标准库，CI 覆盖 Ubuntu 与 Windows）。
+- **Codex CLI**：已核对 `0.170.0`（`codex exec --json -o`、`codex exec resume`）。
+- **Claude Code CLI**：`--permission-prompts none` 要求 `v2.1.259+`（已核对 `2.1.332`）。
+- **Antigravity CLI**：已核对 `1.5.x`（`agy -p --output-format json --sandbox`）。
 
 ## 运行单元测试
 

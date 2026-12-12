@@ -20,7 +20,10 @@ Run from the target project's absolute directory (`cwd`) so Antigravity resolves
   - `--mode auto --sandbox` is also workspace-scoped (auto-approves workspace edits and safe/sandboxed commands while requiring approval for outside-workspace writes and irreversible commands), when supported by the installed `agy` version.
   - Always pass `--disable-slash-commands` unless the user specifically wants a slash command or skill expanded from a prompt starting with `/`.
 - **Restricted flags**: Never pass `--dangerously-skip-permissions` without explicit user authorization for that specific run.
-- **Soft-denied tool caveat**: In headless mode, any tool action requiring interactive approval that cannot be granted is **soft-denied**—the run may still exit `0` while printing a permission notice to `stderr`. Always inspect `stderr` alongside `stdout` so a soft-denied action is never mistaken for completed work.
+- **Sandbox & soft-denied caveats**:
+  - `--sandbox` is **best-effort** (`best_effort_sandbox`): on hosts that do not support Antigravity's terminal sandbox, passing `--sandbox` does not guarantee OS-level isolation.
+  - In headless mode, any tool action requiring interactive approval that cannot be granted is **soft-denied**—the run may still exit `0` while printing a permission notice to `stderr`. Always inspect `stderr` alongside `stdout` so a soft-denied action is never mistaken for completed work.
+- **Argv length / privacy note**: `scripts/delegate.py` invokes `agy -p <spec>` via direct `argv` (no shell). On Windows, specs larger than 24,000 characters (or `.cmd`/`.bat` shims) are rejected pre-flight—use the `stream-json` stdin protocol below for very large prompts or when avoiding process-list visibility.
 
 ## 3. Model & Effort Tiers
 
@@ -33,16 +36,20 @@ Run from the target project's absolute directory (`cwd`) so Antigravity resolves
 
 ## 4. Preferred Launch (`scripts/delegate.py`)
 
+Resolve `scripts/delegate.py` relative to the installed `delegate-agent` skill directory (not the target repo):
+
 ```bash
+DELEGATE_PY="$HOME/.agents/skills/delegate-agent/scripts/delegate.py"
+
 # Initial run
-python3 scripts/delegate.py run \
+python3 "$DELEGATE_PY" run \
   --backend antigravity \
   --cwd /abs/path/to/repo \
   --mode workspace-write \
   --spec-file /tmp/agy-spec.md
 
 # With strict structured output schema
-python3 scripts/delegate.py run \
+python3 "$DELEGATE_PY" run \
   --backend antigravity \
   --cwd /abs/path/to/repo \
   --mode read-only \
@@ -50,7 +57,7 @@ python3 scripts/delegate.py run \
   --spec-file /tmp/agy-spec.md
 
 # Stateful rework using the returned session_id (conversation_id)
-python3 scripts/delegate.py resume \
+python3 "$DELEGATE_PY" resume \
   --backend antigravity \
   --cwd /abs/path/to/repo \
   --mode workspace-write \
@@ -58,7 +65,7 @@ python3 scripts/delegate.py resume \
   --spec-file /tmp/agy-followup.md
 ```
 
-(On Windows PowerShell, replace `python3` with `python`.)
+(On Windows PowerShell, use `python` and backtick `` ` `` or a single line. Note: `agy --effort` supports `low`, `medium`, `high`, `xhigh`, `max`—not `ultra`.)
 
 ## 5. Raw CLI Patterns (Fallback Without Runner)
 
