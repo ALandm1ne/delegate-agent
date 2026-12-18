@@ -57,7 +57,7 @@ python3 "$DELEGATE_PY" resume \
   --spec-file /tmp/claude-followup.md
 ```
 
-(On Windows PowerShell, use `python` and backtick `` ` `` or a single line. Pass `--fork-session` on `resume` only if you want to branch a retry without modifying the prior checkpoint. Note: `claude --effort` supports `low`, `medium`, `high`, `xhigh`, `max`—not `ultra`.)
+(On Windows PowerShell, use `python` and backtick `` ` `` or a single line. Pass `--fork-session` on `resume` only if you want to branch a retry without modifying the prior checkpoint. When passing `--receipt` on `resume` without `--mode`, the runner inherits the prior run's permission mode—inheriting `unsafe-full-access` still requires `--confirm-unsafe`, and passing `--mode read-only` downgrades explicitly. Note: `claude --effort` supports `low`, `medium`, `high`, `xhigh`, `max`—not `ultra`.)
 
 ## 4. Raw CLI Patterns (Fallback Without Runner)
 

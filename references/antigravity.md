@@ -65,7 +65,7 @@ python3 "$DELEGATE_PY" resume \
   --spec-file /tmp/agy-followup.md
 ```
 
-(On Windows PowerShell, use `python` and backtick `` ` `` or a single line. Note: `agy --effort` supports `low`, `medium`, `high`, `xhigh`, `max`—not `ultra`.)
+(On Windows PowerShell, use `python` and backtick `` ` `` or a single line. When passing `--receipt` on `resume` without `--mode`, the runner inherits the prior run's permission mode—inheriting `unsafe-full-access` still requires `--confirm-unsafe`, and passing `--mode read-only` downgrades explicitly. Note: `agy --effort` supports `low`, `medium`, `high`, `xhigh`, `max`—not `ultra`.)
 
 ## 5. Raw CLI Patterns (Fallback Without Runner)
 

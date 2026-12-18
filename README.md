@@ -7,12 +7,13 @@ A lightweight, **single-entry, guardrail-first Agent Skill** with an optional **
 - **Codex CLI** (`codex exec` / `codex exec resume`)
 - **Claude Code CLI** (`claude -p` / `claude -p --resume`)
 - **Antigravity CLI** (`agy -p` / `agy -p --conversation`)
+- **DeepSeek Harness** (`dsh --profile sdk` over bidirectional stdio JSON-RPC 2.0, with programmatic approval allowlist/hooks and live ledger/heartbeat)
 - **Custom local backends** via `~/.config/delegate-agent/` (for private, niche, or internal CLIs)
 
 ## Why `delegate-agent`?
 
 - **Single-entry & token-efficient**: Unlike multi-skill packs that register one skill per backend (or dump verbose JSON/JSONL transcripts back into chat), `delegate-agent` keeps a single frontmatter entry in ambient context, loads only the target backend reference on demand, and returns a compact JSON summary with artifact paths.
-- **Bidirectional & client-neutral**: Works symmetrically across Codex, Claude Code, and Antigravity—not locked to one host plugin or one direction (e.g., Claude → Codex only).
+- **Bidirectional & client-neutral**: Works symmetrically across Codex, Claude Code, Antigravity, and DeepSeek Harness (`dsh`)—not locked to one host plugin or one direction (e.g., Claude → Codex only).
 - **Deterministic pre-flight guardrails & fail-closed parsing**: Prompt-only runbooks rely on model compliance alone. `scripts/delegate.py` enforces hard checks in code: requires explicit absolute `--cwd` paths (blocking roots/`$HOME`/relative paths), resolves CLIs from trusted absolute `PATH` directories only (never implicit CWD), defaults to `read-only`, gates explicit `xhigh`/`max`/`ultra` tiers (`--confirm-high-tier`) and sandbox relaxation (`--confirm-unsafe`), isolates per-run scratch artifacts, fails closed on malformed structured output, and surfaces heuristic `stderr` soft-denial warnings.
 - **Native CLI over MCP or heavy daemons**: Inherits each CLI's existing authentication, sandbox, and Git worktree support with zero background daemons or deprecated MCP bridges.
 - **Public skill, private overrides**: Keep local proxies, personal model aliases, and internal CLIs in `~/.config/delegate-agent/` without forking the repo.
@@ -21,7 +22,7 @@ A lightweight, **single-entry, guardrail-first Agent Skill** with an optional **
 
 **Main Agent Plans, Verifies, and Communicates; Worker Executes Within Scope.**
 
-1. **Authorization & cost guardrails**: Discussion or setup never authorizes a model call. High-consumption reasoning tiers (`xhigh` / `max` / `ultra`) and relaxed sandboxes require explicit user confirmation. No silent model switching or automatic paid retries.
+1. **Authorization, cost & permission ceiling**: Discussion or setup never authorizes a model call. High-consumption reasoning tiers (`xhigh` / `max` / `ultra`) require explicit user confirmation (`--confirm-high-tier`). Execution permission level (`read-only`, `workspace-write`, or full access `--unsafe-full-access --confirm-unsafe`) is chosen by the main agent or by asking the user—and when chosen autonomously, **never exceeds the main agent's own active permission ceiling**. No silent model switching or automatic paid retries.
 2. **Progressive disclosure & low token overhead**: Only the `name` + `description` frontmatter stays in ambient context. When triggered, the main agent loads `SKILL.md` plus **only** the single target backend reference.
 3. **Deterministic execution & compact summaries (`scripts/delegate.py`)**: Instead of hand-writing shell pipelines and pulling huge JSON/JSONL logs back into context, the optional zero-dependency Python 3.10+ runner passes UTF-8 specs via stdin/direct `argv` (keeping spec prose out of shell interpolation), blocks unsafe directories (relative paths, drive roots, `$HOME`), resolves binaries from trusted `PATH` directories only, terminates the full process tree on timeout, fails closed on broken structured envelopes, extracts `session_id` / `conversation_id`, and returns a compact JSON summary with isolated per-run artifact paths.
 4. **Stateful multi-turn rework**: When independent verification (`git diff`, tests, lints) finds bounded issues, resume the exact worker session by ID rather than starting from scratch.
@@ -37,9 +38,11 @@ delegate-agent/
 │   ├── codex.md                   # Codex CLI reference (runner + POSIX/PowerShell)
 │   ├── claude.md                  # Claude Code CLI reference (runner + POSIX/PowerShell)
 │   ├── antigravity.md             # Antigravity CLI reference (runner + raw Python/stream-json)
+│   ├── dsh.md                     # DeepSeek Harness reference (SDK JSON-RPC runner + headless fallback)
 │   └── _template.md               # Template for custom local or community backends
 ├── scripts/
-│   └── delegate.py                # Optional zero-dependency Python 3.10+ runner
+│   ├── delegate.py                # Optional zero-dependency Python 3.10+ runner
+│   └── dsh_sdk.py                 # Zero-dependency DSH stdio JSON-RPC client, approval policy/hook & ledger
 ├── examples/
 │   ├── local.example.md           # Template for ~/.config/delegate-agent/local.md
 │   └── agents-standing-rule.md    # Example AGENTS.md standing delegation rule
@@ -166,12 +169,13 @@ Every `run` / `resume` invocation streams raw logs into an isolated per-run scra
 
 ### Deterministic Guardrails & Known Boundaries
 
-- **Workspace & binary safety**: Rejects relative paths (`.`, `..`), non-existent paths, filesystem/drive/UNC roots (`/`, `C:\`), and `$HOME` for `--cwd` and `--add-dir`. Resolves executables from trusted absolute `PATH` entries only (never searches implicit CWD on Windows Python 3.10/3.11) and prefers native `.exe` over `.cmd`/`.bat` shims.
+- **Workspace & binary safety**: Rejects relative paths (`.`, `..`), non-existent paths, filesystem/drive/UNC roots (`/`, `C:\`), and `$HOME` for `--cwd` and `--add-dir`. Resolves executables from trusted absolute `PATH` entries only (never searches implicit CWD on Windows Python 3.10/3.11), prefers native `.exe` over `.cmd`/`.bat` shims, and on Windows falls back to the official DeepSeek Harness Desktop launcher for `dsh` when not yet added to `PATH`.
 - **Explicit-tier & permission gates**: Defaults to `--mode read-only` on `run`. Blocks explicit high-cost tiers (`xhigh`, `max`, `ultra`, or matching model suffixes) unless `--confirm-high-tier` is passed, and blocks `--unsafe-full-access` unless `--confirm-unsafe` is passed. Reports `requested_mode`, `backend_permission_mode`, `unsafe_full_access`, and `sandbox_enforcement` consistently in `dry-run` and final summaries.
-- **Per-backend capability & resume checks**: Validates supported `--effort` levels per backend (`ultra` is Codex-only), rejects flag-like `--session-id` values (enforcing strict UUIDs for `codex resume`), rejects `--fork-session` on `run`, and rejects named `--worktree` on Codex.
+- **DSH autonomous & programmatic controls**: For `--backend dsh`, `dsh --profile sdk` supports both confined programmatic approval gating (fail-closed default under `read-only` / `workspace-write`, opt-in `--dsh-approve-tools` allowlist or dynamic `--approval-hook`) and hands-off full-access execution (`--unsafe-full-access --confirm-unsafe` → `danger-full-access`, `--timeout 0` no wall-clock kill, and optional `--dsh-goal` native multi-round `/goal` loop). Every run streams an append-only `dsh-events.jsonl` ledger + atomic `dsh-status.json` heartbeat in `scratch_dir` while keeping `stdout` strictly limited to the compact final JSON summary.
+- **Per-backend capability & resume checks**: Validates supported `--effort` levels per backend (`ultra` is Codex-only; `off` is DSH-only), rejects flag-like `--session-id` values (enforcing strict UUIDs for `codex resume`), rejects `--fork-session` on `run`, and rejects named `--worktree` on Codex.
 - **Fail-closed parsing & artifact isolation**: `--dry-run` creates zero files/directories. Real runs allocate an isolated subdirectory per `run_id` so stale outputs are never reused. Malformed/empty JSON envelopes fail closed with `invalid_backend_output`.
 - **Known limitations**:
-  - Isolation strength varies by CLI: Codex uses OS sandboxing (`os_sandbox`), Antigravity `--sandbox` is best-effort (`best_effort_sandbox`), and Claude Code enforces permission modes (`permission_mode_only`) plus `--tools` / `--disallowed-tools`.
+  - Isolation strength varies by CLI: Codex uses OS sandboxing (`os_sandbox`), DeepSeek Harness combines workspace sandboxing with approval gating (`workspace_sandbox`), Antigravity `--sandbox` is best-effort (`best_effort_sandbox`), and Claude Code enforces permission modes (`permission_mode_only`) plus `--tools` / `--disallowed-tools`.
   - `codex resume` inherits its original session's sandbox and model: pass `--receipt <artifacts.receipt>` on `resume` to machine-verify the original `cwd`, `session_id`, cost tier, and sandbox (without `--receipt`, summary reports `inherited_unverified`).
   - On Windows, npm-installed CLIs (e.g. `claude.cmd`) run through a `.cmd` shim; the runner passes spec bodies via `stdin` and rejects shell metacharacters in CLI flags, and rejects passing Antigravity's `argv` spec through a `.cmd` shim or above 24,000 characters.
   - `soft_denied_warnings` is a best-effort `stderr` heuristic; always verify `git diff` and tests independently.
@@ -183,7 +187,7 @@ Keep machine-specific proxies, model aliases, and private CLIs out of Git by pla
 - `~/.config/delegate-agent/local.md` — personal model aliases, local proxy notes, and custom backend registry (see [examples/local.example.md](./examples/local.example.md)).
 - `~/.config/delegate-agent/backends/<name>.md` — reference doc for any additional CLI (see [references/_template.md](./references/_template.md)).
 
-**Trust boundary**: Custom backends are documentation-level extensions for the main agent, not executable runner plugins (`scripts/delegate.py` only executes `codex`, `claude`, and `antigravity`). The runner stays stateless and never reads `local.md`; local aliases cannot bypass user confirmation gates.
+**Trust boundary**: Custom backends are documentation-level extensions for the main agent, not executable runner plugins (`scripts/delegate.py` executes the built-in `codex`, `claude`, `antigravity`, and `dsh` backends). The runner stays stateless and never reads `local.md`; local aliases cannot bypass user confirmation gates.
 
 ## Compatibility & Tested Versions
 
@@ -191,6 +195,7 @@ Keep machine-specific proxies, model aliases, and private CLIs out of Git by pla
 - **Codex CLI**: tested against `0.170.0` (`codex exec --json -o`, `codex exec resume`).
 - **Claude Code CLI**: requires `v2.1.259+` for `--permission-prompts none` (tested against `2.1.332`).
 - **Antigravity CLI**: tested against `1.5.x` (`agy -p --output-format json --sandbox`).
+- **DeepSeek Harness CLI (`dsh`)**: tested against `0.2.2-rc.5` (`dsh --profile sdk` JSON-RPC 2.0 stdio).
 
 ## Running Tests
 

@@ -7,12 +7,13 @@
 - **Codex CLI**（`codex exec` / `codex exec resume`）
 - **Claude Code CLI**（`claude -p` / `claude -p --resume`）
 - **Antigravity CLI**（`agy -p` / `agy -p --conversation`）
+- **DeepSeek Harness**（`dsh --profile sdk` 双向 stdio JSON-RPC 2.0，支持程序化审批白名单/钩子与实时运行台账/heartbeat）
 - **自定义本地后端**：通过 `~/.config/delegate-agent/` 挂载私有或小众 CLI，不污染开源仓库
 
 ## 为什么选择 `delegate-agent`？
 
 - **单入口 + 极低 Token 开销**：相比按后端拆成多个独立 Skill（或把大段原始 JSON/JSONL 日志读回主对话），本仓库常驻仅占 1 条 frontmatter，触发后只按需读取 1 份目标后端手册，并由执行器只回传精简 JSON 摘要与日志路径。
-- **跨端双向可用**：在 Codex、Claude Code、Antigravity 之间对称工作，不绑定单一宿主插件，也不局限于“Claude → Codex”单向调用。
+- **跨端双向可用**：在 Codex、Claude Code、Antigravity、DeepSeek Harness（`dsh`）之间对称工作，不绑定单一宿主插件，也不局限于“Claude → Codex”单向调用。
 - **代码层确定性护栏与 Fail-Closed 解析**：纯提示词规范只能靠模型自觉遵守；`scripts/delegate.py` 把关键约束前移为确定性拦截——强制 `--cwd` 为显式绝对路径（拒绝相对路径、盘符根目录与 `$HOME`）、仅从受信任绝对 `PATH` 解析可执行文件（杜绝 Windows 当前目录劫持）、默认 `read-only`、显式高消耗档位（`xhigh`/`max`/`ultra`）强制 `--confirm-high-tier`、放宽沙箱强制 `--confirm-unsafe`、按次隔离产物目录、结构化输出解析失败时 fail-closed，并捕捉 `stderr` 里的启发式软拒绝告警。
 - **原生 CLI 优先，拒绝重型编排与 MCP 桥接**：直接复用各 CLI 既有认证、沙箱和 Git worktree，无需常驻守护进程，也不依赖已弃用的 MCP 封装层。
 - **公私分离的本地扩展**：把本机代理、个人模型别名和私有 CLI 放在 `~/.config/delegate-agent/`，无需 fork 公开仓库即可长期自用。
@@ -21,7 +22,7 @@
 
 **主 Agent 负责规划、验收与人话交付；Worker 在显式边界内执行。**
 
-1. **授权与成本护栏**：单纯讨论或配置绝不授权模型调用；升级到高消耗推理档位（`xhigh` / `max` / `ultra`）或放宽沙箱必须获得当次明确确认；禁止静默换模型或自动重试付费调用。
+1. **授权、成本护栏与权限上限**：单纯讨论或配置绝不授权模型调用；升级到高消耗推理档位（`xhigh` / `max` / `ultra`）必须获得用户明确确认（`--confirm-high-tier`）；执行权限级别（`read-only`、`workspace-write` 或完全权限 `--unsafe-full-access --confirm-unsafe`）由主 Agent 按任务决定或询问用户，**主 Agent 自行决定时默认不超过主 Agent 自身的当前权限级别**。禁止静默换模型或自动重试付费调用。
 2. **渐进披露与低 Token 消耗**：未触发时只常驻 `name` + `description`；触发后只读 `SKILL.md` 和目标后端那 1 份参考手册。
 3. **确定性护栏与精简摘要（`scripts/delegate.py`）**：零外部依赖（仅 Python 3.10+ 标准库）。通过 stdin 或直接 `argv` 传递 UTF-8 Execution Spec（避免正文进入 shell 插值），拦截相对路径/根目录/`$HOME`，仅从受信任 `PATH` 解析 CLI，超时自动清理整棵进程树，对损坏的结构化输出 fail-closed，提取 `session_id` / `conversation_id` 并按次隔离日志目录，只向主 Agent 输出精简 JSON 摘要。
 4. **有状态多轮返工**：主 Agent 独立核验 `git diff` 与测试后，如发现授权范围内的小缺陷，按显式 `session_id` 续接原会话返工，而非推倒重来。
@@ -37,9 +38,11 @@ delegate-agent/
 │   ├── codex.md                   # Codex CLI 参考手册（含包装器 + POSIX/PowerShell）
 │   ├── claude.md                  # Claude Code CLI 参考手册（含包装器 + POSIX/PowerShell）
 │   ├── antigravity.md             # Antigravity CLI 参考手册（含包装器 + 原生 Python/stream-json）
+│   ├── dsh.md                     # DeepSeek Harness 参考手册（SDK JSON-RPC 执行器 + headless 回退）
 │   └── _template.md               # 自定义本地后端 / 社区贡献模板
 ├── scripts/
-│   └── delegate.py                # 可选零依赖 Python 3.10+ 执行器
+│   ├── delegate.py                # 可选零依赖 Python 3.10+ 执行器
+│   └── dsh_sdk.py                 # 零依赖 DSH stdio JSON-RPC 客户端、审批策略/钩子与台账模块
 ├── examples/
 │   ├── local.example.md           # ~/.config/delegate-agent/local.md 示例模板
 │   └── agents-standing-rule.md    # 项目 AGENTS.md 长期授权规则示例
@@ -166,12 +169,13 @@ python -B $DelegatePy run `
 
 ### 确定性护栏与已知边界
 
-- **工作区与可执行文件安全**：`--cwd` 与 `--add-dir` 必须为存在的显式绝对路径，拒绝相对路径（`.`、`..`）、文件系统/盘符/UNC 根目录及 `$HOME`。仅从受信任的绝对 `PATH` 目录解析可执行文件（避免 Windows Python 3.10/3.11 隐式搜索当前目录），并优先选择原生 `.exe`。
+- **工作区与可执行文件安全**：`--cwd` 与 `--add-dir` 必须为存在的显式绝对路径，拒绝相对路径（`.`、`..`）、文件系统/盘符/UNC 根目录及 `$HOME`。仅从受信任的绝对 `PATH` 目录解析可执行文件（避免 Windows Python 3.10/3.11 隐式搜索当前目录），优先选择原生 `.exe`；Windows 下未开启桌面端 PATH 时，对 `dsh` 自动回退探测官方桌面端安装路径。
 - **显式档位与权限门禁**：`run` 默认 `--mode read-only`；显式高消耗档位（`xhigh` / `max` / `ultra` 及对应后缀）强制 `--confirm-high-tier`；`--unsafe-full-access` 强制 `--confirm-unsafe`；`dry-run` 与实际摘要共用同一份权限计划（包含 `requested_mode`、`backend_permission_mode`、`unsafe_full_access`、`sandbox_enforcement`）。
-- **后端能力矩阵与续接校验**：按后端校验 `--effort` 枚举（`ultra` 仅 Codex 支持）；拒绝 `-` 开头的 `--session-id`（`codex resume` 强制严格 UUID，防止 `--last` 注入）；拒绝在 `run` 上误传 `--fork-session` 或对 Codex 传入带名称的 `--worktree`。
+- **DSH 自主放手执行与程序化审批台账**：`--backend dsh` 基于 `dsh --profile sdk` 同时支持受限模式下的程序化审批（`read-only` / `workspace-write` 默认 fail-closed 拒绝，可选 `--dsh-approve-tools` 白名单或 `--approval-hook` 外部钩子）与完全权限放手执行（`--unsafe-full-access --confirm-unsafe` 直通 `danger-full-access`，配合 `--timeout 0` 不限时静默等待与可选 `--dsh-goal` 原生多轮目标自检闭环）；所有运行均在 `scratch_dir` 实时写入 `dsh-events.jsonl` 审计台账与 `dsh-status.json` heartbeat，同时保持 `stdout` 仅输出精简 JSON 摘要。
+- **后端能力矩阵与续接校验**：按后端校验 `--effort` 枚举（`ultra` 仅 Codex 支持，`off` 仅 DSH 支持）；拒绝 `-` 开头的 `--session-id`（`codex resume` 强制严格 UUID，防止 `--last` 注入）；拒绝在 `run` 上误传 `--fork-session` 或对 Codex 传入带名称的 `--worktree`。
 - **Fail-Closed 解析与产物隔离**：`--dry-run` 与 `cli_not_found` 不创建任何目录或文件；真实运行按 `run_id` 创建独立子目录，防止复读旧产物；JSON 输出损坏或缺失关键字段时 fail-closed 返回 `invalid_backend_output`。
 - **已知限制**：
-  - 三个 CLI 的隔离强度不同：Codex 提供操作系统级沙箱（`os_sandbox`），Antigravity `--sandbox` 取决于宿主支持（`best_effort_sandbox`），Claude Code 依靠权限模式（`permission_mode_only`）与 `--tools` / `--disallowed-tools` 限制工具面。
+  - 各 CLI 的隔离强度不同：Codex 提供操作系统级沙箱（`os_sandbox`），DeepSeek Harness 结合工作区沙箱与审批门禁（`workspace_sandbox`），Antigravity `--sandbox` 取决于宿主支持（`best_effort_sandbox`），Claude Code 依靠权限模式（`permission_mode_only`）与 `--tools` / `--disallowed-tools` 限制工具面。
   - `codex resume` 继承原会话沙箱与模型：续接时传入上次返回的 `--receipt <artifacts.receipt>` 即可机器核验原 `cwd`、`session_id`、高成本档位与沙箱状态（未传 `--receipt` 时摘要诚实标为 `inherited_unverified`）。
   - Windows 下通过 npm 安装的 CLI（如 `claude.cmd`）属于 `.cmd` shim：执行器通过 `stdin` 传递 spec 正文并拦截 CLI 参数中的 shell 元字符；对需要通过 `argv` 传参的 Antigravity，执行器拒绝 `.cmd` shim 以及超过 24,000 字符的超长 spec。
   - `soft_denied_warnings` 属于 `stderr` 启发式提取，不能替代主 Agent 的独立 `git diff` 与测试验收。
@@ -183,7 +187,7 @@ python -B $DelegatePy run `
 - `~/.config/delegate-agent/local.md`：记录本机代理前提、个人模型别名和自定义后端入口（参考 [examples/local.example.md](./examples/local.example.md)）。
 - `~/.config/delegate-agent/backends/<name>.md`：为自定义或小众 CLI 编写参考手册（参考 [references/_template.md](./references/_template.md)）。
 
-**信任边界**：自定义后端属于面向主 Agent 的**文档级扩展**，而非执行器插件（`scripts/delegate.py` 仅直接执行内置的 `codex`、`claude`、`antigravity`）。执行器保持无状态且不读取 `local.md`；本地别名不能绕过用户授权确认门禁。
+**信任边界**：自定义后端属于面向主 Agent 的**文档级扩展**，而非执行器插件（`scripts/delegate.py` 直接执行内置的 `codex`、`claude`、`antigravity`、`dsh` 四个后端）。执行器保持无状态且不读取 `local.md`；本地别名不能绕过用户授权确认门禁。
 
 ## 兼容性与已验证版本
 
@@ -191,6 +195,7 @@ python -B $DelegatePy run `
 - **Codex CLI**：已核对 `0.170.0`（`codex exec --json -o`、`codex exec resume`）。
 - **Claude Code CLI**：`--permission-prompts none` 要求 `v2.1.259+`（已核对 `2.1.332`）。
 - **Antigravity CLI**：已核对 `1.5.x`（`agy -p --output-format json --sandbox`）。
+- **DeepSeek Harness CLI（`dsh`）**：已核对 `0.2.2-rc.5`（`dsh --profile sdk` 双向 JSON-RPC 2.0 stdio）。
 
 ## 运行单元测试
 

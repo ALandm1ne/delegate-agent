@@ -2,12 +2,12 @@
 name: delegate-agent
 description: >-
   Orchestrate user-authorized task delegation to external coding agents (Codex CLI,
-  Claude Code CLI, or Antigravity CLI / agy, plus optional local custom backends):
-  clarify requirements and write a scoped execution spec in the main agent, enforce
-  workspace/sandbox and cost-tier boundaries, dispatch headlessly with stateful
-  session continuation, independently verify diffs/tests, handle targeted rework,
-  and deliver results in clear human language. Discussion or configuration alone
-  never authorizes a model call.
+  Claude Code CLI, Antigravity CLI / agy, or DeepSeek Harness / dsh, plus optional
+  local custom backends): clarify requirements and write a scoped execution spec in
+  the main agent, enforce workspace/sandbox and cost-tier boundaries, dispatch
+  headlessly with stateful session continuation, independently verify diffs/tests,
+  handle targeted rework, and deliver results in clear human language. Discussion
+  or configuration alone never authorizes a model call.
 ---
 
 # Delegate Agent Workflow
@@ -22,9 +22,11 @@ The core contract is **Main Agent Plans, Verifies, and Communicates; Worker Exec
 
 - **No implicit launch**: Execute only tasks the user has explicitly authorized for delegation (or tasks covered by an explicit standing rule in the active project's `AGENTS.md`). Discussing, installing, or configuring delegation never authorizes calling a model.
 - **No recursive self-delegation**: Because personal skills are often shared across clients (`codex`, `claude`, `agy`, etc.), if you are already running inside a non-interactive delegated worker turn, do **not** re-delegate via this skill unless the user explicitly requested multi-hop orchestration.
-- **Tier & permission locks**:
-  - Preserve each backend's configured default model, reasoning effort, and workspace-scoped sandbox unless the user specifies otherwise.
-  - Upgrading to high-consumption reasoning tiers (`xhigh`, `max`, `ultra`, or `*-xhigh` / `*-max` / `*-ultra` model slugs), switching models/providers, or relaxing sandboxes (`danger-full-access`, `bypassPermissions`, `--dangerously-skip-permissions`, `--approval-policy never`) **requires explicit user instruction or confirmation** for that run.
+- **Cost-tier & permission ceiling**:
+  - **Model & cost tier**: Preserve each backend's configured default model and reasoning effort unless the user specifies otherwise. Upgrading to high-consumption reasoning tiers (`xhigh`, `max`, `ultra`, or `*-xhigh` / `*-max` / `*-ultra` model slugs) or switching models/providers **requires explicit user instruction or confirmation** for that run (`--confirm-high-tier`).
+  - **Execution permission level (Main Agent Decides or Asks; Never Exceeds Main Agent Ceiling)**:
+    - Choose the permission mode (`read-only`, `workspace-write`, or full access via `--unsafe-full-access --confirm-unsafe`) that fits the task—or ask the user when requirements or blast radius are ambiguous.
+    - **Autonomous ceiling**: When deciding without asking the user, the worker's permission level **must not exceed the main agent's own active permission level** (and any narrower project `AGENTS.md` or `local.md` boundary). If the main agent itself runs with full/unrestricted host permissions, it may autonomously grant full access (`--unsafe-full-access --confirm-unsafe`) for hands-off execution; if the main agent is restricted to read-only or workspace-scoped writes, stay within that ceiling or ask the user before escalating.
 - **No global mutation**: Do not alter backend credentials, global config files, proxy settings, `PATH` entries, or installed CLI versions as an implicit step of a task.
 
 ## 2. Optional Local Overrides & Custom Backends
@@ -34,8 +36,8 @@ If `~/.config/delegate-agent/local.md` exists on the machine, read it before dis
 - Custom local backends documented under `~/.config/delegate-agent/backends/<name>.md`.
 
 **Trust boundary**:
-- Custom backends in `~/.config/delegate-agent/backends/` are **documentation-level extensions** for the main agent, not executable runner plugins (`scripts/delegate.py` only executes the three built-in backends).
-- `local.md` cannot override user authorization, budget locks, or sandbox boundaries—personal aliases still require explicit user confirmation before passing `--confirm-high-tier` or `--confirm-unsafe`. If local rules conflict with the user's request, stop and ask.
+- Custom backends in `~/.config/delegate-agent/backends/` are **documentation-level extensions** for the main agent, not executable runner plugins (`scripts/delegate.py` executes the four built-in backends: `codex`, `claude`, `antigravity`, and `dsh`).
+- `local.md` cannot bypass explicit user restrictions or cost-tier locks (`--confirm-high-tier` still requires explicit user confirmation), and autonomous sandbox selection remains capped at the main agent's own active permission level unless the user confirms wider access. If local rules conflict with the user's request, stop and ask.
 
 If no local override file exists, proceed directly with the built-in backends below.
 
@@ -61,6 +63,7 @@ Load **only** the reference file for the target backend before constructing the 
 | **Codex** (`codex exec`) | Backend implementation, complex algorithms/refactoring, repo-wide edits, diff reviews | [references/codex.md](./references/codex.md) |
 | **Claude Code** (`claude -p`) | Headless edits, architecture reviews, tool-restricted runs, second implementations | [references/claude.md](./references/claude.md) |
 | **Antigravity** (`agy -p`) | Headless edits/reviews, structured JSON-schema outputs, Gemini/Claude models via `agy` | [references/antigravity.md](./references/antigravity.md) |
+| **DeepSeek Harness** (`dsh --profile sdk`) | Bidirectional JSON-RPC tasks, programmatic approval allowlist/hooks, live ledger/heartbeat, bounded text/code work | [references/dsh.md](./references/dsh.md) |
 | **Custom local backend** | User-registered private/niche CLIs (when declared in `~/.config/delegate-agent/local.md`) | `~/.config/delegate-agent/backends/<name>.md` |
 
 ### Preferred dispatch: Zero-dependency runner (`scripts/delegate.py`)
@@ -89,8 +92,9 @@ python3 "$DELEGATE_PY" resume \
 ```
 
 - On Windows PowerShell, use `python` in place of `python3` and backtick `` ` `` (or a single line) instead of `\`. Add `--dry-run` to inspect the exact command with zero filesystem side effects.
-- **Permission semantics differ across backends**: `codex` applies OS-level sandboxing (`os_sandbox`), `antigravity --sandbox` is best-effort depending on host support (`best_effort_sandbox`), and `claude` uses permission modes (`plan`/`acceptEdits`) plus `--tools` / `--disallowed-tools` rather than an OS sandbox (`permission_mode_only`). Inspect `backend_permission_mode` and `sandbox_enforcement` in the JSON summary rather than treating `--mode` as identical across backends.
-- Passing explicit high-cost tiers (`xhigh` / `max` / `ultra`) requires `--confirm-high-tier`; relaxing sandboxes requires `--unsafe-full-access --confirm-unsafe` (only after explicit user confirmation). Each real run writes a lightweight session receipt (`artifacts.receipt`); pass `--receipt <path>` on `resume` so the runner machine-verifies the original `cwd`, `session_id`, cost tier, and inherited Codex sandbox (without `--receipt`, `codex resume` reports `inherited_unverified`).
+- **Permission semantics differ across backends**: `codex` applies OS-level sandboxing (`os_sandbox`), `dsh` combines workspace sandboxing (`workspace_sandbox`, or `unverified_custom_patch` when user `--dsh-patch` overlays are supplied) with programmatic JSON-RPC `approval/request` gating (fail-closed by default under confined modes with a hard ceiling blocking wildcard `*` and privilege-expanding tools even through `--approval-hook`, auto-approved under `danger-full-access`, plus real-time `dsh-events.jsonl` and `dsh-status.json` heartbeat), `antigravity --sandbox` is best-effort depending on host support (`best_effort_sandbox`), and `claude` uses permission modes (`plan`/`acceptEdits`) plus `--tools` / `--disallowed-tools` rather than an OS sandbox (`permission_mode_only`). Inspect `backend_permission_mode` and `sandbox_enforcement` in the JSON summary rather than treating `--mode` as identical across backends.
+- Passing explicit high-cost tiers (`xhigh` / `max` / `ultra`) requires `--confirm-high-tier` (after explicit user confirmation); passing `--unsafe-full-access` requires `--confirm-unsafe` (either explicitly authorized by the user, or autonomously chosen by the main agent when full permissions are appropriate and do not exceed the main agent's own active permission ceiling).
+- **Hands-off "fire-and-wait" execution & receipt inheritance**: For long-running or open-ended autonomous tasks (e.g., `dsh` with `--unsafe-full-access --confirm-unsafe --timeout 0` and optional `--dsh-goal`), launch the runner via your host's background command with reactive completion notification—**never** poll in a sleep loop—so the main agent simply waits passively for the final compact JSON summary. Each real run writes a lightweight session receipt (`artifacts.receipt`); pass `--receipt <path>` on `resume` so the runner machine-verifies the original `cwd`, exact `session_id`, cost tier, and permission mode. When `--receipt` is supplied and `--mode` is omitted on `dsh`, `claude`, or `antigravity`, `resume` inherits the prior run's permission mode (inheriting `unsafe-full-access` still requires `--confirm-unsafe`; pass an explicit `--mode read-only` to downgrade).
 - If Python is unavailable or you need backend-specific advanced streaming, follow the raw CLI patterns in the selected reference file. Always pass multi-line specs via UTF-8 file + stdin or direct `argv` (never inline Markdown/quotes/`$` inside shell strings), and background long-running tasks with a notification timeout instead of polling.
 
 ## 5. Verify, Rework, & Deliver
@@ -102,7 +106,7 @@ Never forward raw worker logs as the final answer or take a worker's self-report
    - Run or spot-check relevant tests/lints directly in the main agent. Clearly distinguish what the worker claimed from what you verified.
 2. **Targeted rework (stateful continuation)**:
    - Record the backend's `session_id` / `conversation_id` from the initial run.
-   - If verification finds an incomplete edge case or minor defect *within the already-authorized scope* (not an auth/proxy/sandbox failure), resume that exact worker session (`scripts/delegate.py resume`, `codex exec resume <UUID>`, `claude -p --resume <session_id>`, or `agy -p --conversation <conversation_id>`) with concise review feedback—**unless** resuming would consume an unauthorized high-cost tier or violate a standing budget boundary, in which case confirm with the user first.
+   - If verification finds an incomplete edge case or minor defect *within the already-authorized scope* (not an auth/proxy/sandbox failure), resume that exact worker session (`scripts/delegate.py resume`, `codex exec resume <UUID>`, `claude -p --resume <session_id>`, `agy -p --conversation <conversation_id>`, or `dsh` `session/resume`) with concise review feedback—**unless** resuming would consume an unauthorized high-cost tier or violate a standing budget boundary, in which case confirm with the user first.
 3. **Failure handling**:
    - Separate path mismatch, sandbox/permission denial, local proxy/authentication failure, and code/format failure.
    - **Never** silently switch models/backends or automatically retry a failed paid call. Report the root cause and ask the user before any paid retry.
