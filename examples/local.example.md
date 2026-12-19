@@ -6,7 +6,7 @@ Copy this file to `~/.config/delegate-agent/local.md` to declare machine-specifi
 
 ## 1. Local Proxies & Gateways
 
-- **Codex**: If `~/.codex/config.toml` points to a local router/proxy (e.g. `http://127.0.0.1:8080/v1`), verify that the local service is running before diagnosing upstream errors.
+- If `~/.codex/config.toml` points to a local router or proxy, verify that it is running before diagnosing upstream errors.
 
 ## 2. Personal Model Aliases
 
@@ -14,8 +14,8 @@ When the user mentions a shorthand alias in chat, resolve it in the main agent a
 
 | Alias | Backend | Concrete Flags | Requires Confirmation |
 |:---|:---|:---|:---|
-| `codex-deep` | `codex` | `--model <your-model> --effort xhigh --confirm-high-tier` | Yes (`xhigh`) |
-| `claude-opus` | `claude` | `--model opus --effort high` | Confirm if switching to higher-cost tier |
+| `<your-codex-alias>` | `codex` | `--model <your-model> --effort xhigh --confirm-high-tier` | Yes (`xhigh`) |
+| `<your-claude-alias>` | `claude` | `--model <your-model> --effort high` | Confirm if switching to a higher-cost tier |
 
 ## 3. Custom Local Backends
 

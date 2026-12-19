@@ -9,6 +9,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
@@ -17,12 +18,17 @@ sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
 import delegate  # noqa: E402
 import dsh_sdk  # noqa: E402
+import stream_monitor  # noqa: E402
 
 
 class DelegateRunnerTests(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory(prefix="delegate-test-")
-        self.tmp_path = Path(self._tmp.name)
+        self.tmp_path = Path(self._tmp.name).resolve()
+        env = mock.patch.dict(os.environ, {"DELEGATE_AGENT_STATE_DIR": str(self.tmp_path / "state"),
+                                           "DELEGATE_AGENT_DEPTH": "0", "DELEGATE_AGENT_MAX_DEPTH": "1"})
+        env.start()
+        self.addCleanup(env.stop)
         self.work_dir = self.tmp_path / "project"
         self.work_dir.mkdir()
         self.spec_file = self.tmp_path / "spec.md"
@@ -48,7 +54,7 @@ class DelegateRunnerTests(unittest.TestCase):
         tree_terminated: bool = False,
         final_file_text: str | None = None,
     ):
-        def fake_streaming(cmd, *, cwd, stdin_payload, raw_stdout_path, raw_stderr_path, timeout):
+        def fake_streaming(cmd, *, cwd, stdin_payload, raw_stdout_path, raw_stderr_path, timeout, **kwargs):
             raw_stdout_path.write_text(stdout_text, encoding="utf-8")
             raw_stderr_path.write_text(stderr_text, encoding="utf-8")
             if final_file_text is not None and "-o" in cmd:
@@ -286,7 +292,7 @@ class DelegateRunnerTests(unittest.TestCase):
             self.assertEqual(code, 2, f"Expected block for codex sid={bad_sid!r}")
             self.assertEqual(data["failure_category"], "guardrail_blocked")
 
-        # Valid Codex UUID places options before positional SESSION_ID and reports inherited_unverified
+        # Valid Codex UUID places options before positional SESSION_ID and launches read-only by default
         valid_uuid = "12345678-1234-1234-1234-123456789abc"
         code, data = self._run_cli([
             "resume", "--backend", "codex", "--cwd", str(self.work_dir),
@@ -294,8 +300,8 @@ class DelegateRunnerTests(unittest.TestCase):
             "--spec-file", str(self.spec_file), "--dry-run",
         ])
         self.assertEqual(code, 0)
-        self.assertEqual(data["mode"], "inherited_unverified")
-        self.assertEqual(data["sandbox_enforcement"], "inherited_unverified")
+        self.assertEqual(data["mode"], "read-only")
+        self.assertEqual(data["sandbox_enforcement"], "os_sandbox")
         self.assertEqual(data["command"][-2:], [valid_uuid, "-"])
 
         # Claude & Antigravity block flag-like session IDs
@@ -307,11 +313,11 @@ class DelegateRunnerTests(unittest.TestCase):
             self.assertEqual(code, 2)
             self.assertEqual(data["failure_category"], "guardrail_blocked")
 
-    def test_codex_resume_blocks_sandbox_mutation(self) -> None:
+    def test_codex_resume_rejects_add_dir(self) -> None:
         code, data = self._run_cli([
             "resume", "--backend", "codex", "--cwd", str(self.work_dir),
             "--session-id", "12345678-1234-1234-1234-123456789abc",
-            "--mode", "workspace-write", "--spec-file", str(self.spec_file), "--dry-run",
+            "--add-dir", str(self.tmp_path), "--spec-file", str(self.spec_file), "--dry-run",
         ])
         self.assertEqual(code, 2)
         self.assertEqual(data["failure_category"], "guardrail_blocked")
@@ -953,6 +959,9 @@ class DelegateRunnerTests(unittest.TestCase):
 
 MODE = {mode!r}
 SESSION_WD = {wd_str!r}
+assert os.environ["DELEGATE_AGENT_BACKEND"] == "dsh"
+assert os.environ["DELEGATE_AGENT_DEPTH"] == "1"
+assert os.environ["DELEGATE_AGENT_CALLER_RUN_ID"]
 
 def send(obj):
     sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\\n")
@@ -1171,8 +1180,11 @@ while True:
         hook = self.tmp_path / "approval_hook.py"
         # Hook tries to approve both `write_file` and `bash`; ceiling must still block `bash` under confined mode
         hook.write_text(
-            "import json, sys\n"
+            "import json, os, sys\n"
             "req = json.loads(sys.stdin.read())\n"
+            "assert os.environ['DELEGATE_AGENT_DEPTH'] == '1'\n"
+            "assert os.environ['DELEGATE_AGENT_BACKEND'] == 'dsh'\n"
+            "assert os.environ['DELEGATE_AGENT_CALLER_RUN_ID'] == req['run_id']\n"
             "if req.get('tool_name') in ('write_file', 'bash'):\n"
             "    print(json.dumps({'outcome': 'allowed-once', 'note': 'approved by test hook'}))\n"
             "else:\n"
@@ -1258,6 +1270,11 @@ while True:
 
         heartbeat = json.loads(status_path.read_text(encoding="utf-8"))
         self.assertEqual(heartbeat["phase"], "completed")
+        _, snapshot = self._run_cli(["status", "--run-id", data["run_id"]])
+        self.assertEqual(snapshot["backend"], "dsh")
+        self.assertEqual(snapshot["event_count"], data["event_count"])
+        self.assertEqual(snapshot["session_id"], data["session_id"])
+        self.assertFalse(snapshot["alive"])
         self.assertEqual(heartbeat["approvals"], {"total": 4, "allowed": 2, "denied": 2})
 
         # Resume with receipt verifies working directory, switches permission, transmits inherited effort, and discards Turn 1 replay
@@ -1664,6 +1681,904 @@ while True:
         self.assertEqual(code3, 124)
         self.assertEqual(data3["failure_category"], "timeout")
         self.assertTrue(data3["process_tree_terminated"])
+
+
+    # CLI compatibility, continuation and native review
+    SID = "11111111-2222-3333-4444-555555555555"
+
+    def _args(self, backend="codex", action="run"):
+        return [action, "--backend", backend, "--cwd", str(self.work_dir),
+                "--spec-text", "Inspect 模块", "--scratch-dir", str(self.tmp_path / "runs"),
+                "--binary", sys.executable]
+
+    def _receipt(self, **values):
+        path = self.tmp_path / "receipt.json"
+        payload = dict(backend="codex", cwd=str(self.work_dir), session_id=self.SID, requested_mode="workspace-write")
+        payload.update(values)
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        return str(path)
+
+    def _dry(self, argv, expected=0):
+        code, body = self._run_cli([*argv, "--dry-run"])
+        self.assertEqual(code, expected, body)
+        return body
+
+    def test_codex_approvals_all_actions(self):
+        for action in ("run", "review", "resume", "fork"):
+            args = self._args(action=action)
+            if action in ("resume", "fork"):
+                args += ["--session-id", self.SID]
+            cmd = self._dry(args)["command"]
+            self.assertNotIn("-a", cmd)
+            expected = ["exec"]
+            if action != "review":
+                expected += ["-C", str(self.work_dir)]
+            expected += ["-s", "read-only", "-c", 'approval_policy="never"']
+            if action != "run":
+                expected.append(action)
+            self.assertEqual(cmd[1:1 + len(expected)], expected)
+            self.assertEqual(cmd[-1], "-")
+            unsafe = self._dry(args + ["--unsafe-full-access", "--confirm-unsafe"])["command"]
+            self.assertNotIn("-a", unsafe)
+            if action == "run":
+                self.assertIn('approval_policy="never"', unsafe)
+                self.assertEqual(unsafe[unsafe.index("-s") + 1], "danger-full-access")
+            else:
+                self.assertNotIn("-s", unsafe)
+                self.assertNotIn("-c", unsafe)
+                self.assertIn("--dangerously-bypass-approvals-and-sandbox", unsafe)
+                if action in ("resume", "fork"):
+                    self.assertEqual(unsafe[2:5], ["-C", str(self.work_dir), action])
+            self._dry(args + ["--codex-approve-for-me"], 2)
+
+    def test_approve_for_me_constraints_and_receipt(self):
+        flags = ["--mode", "workspace-write", "--codex-approve-for-me"]
+        args = self._args() + flags
+        cmd = self._dry(args)["command"]
+        self.assertEqual(cmd[1], "exec")
+        self.assertIn("--approve-for-me", cmd)
+        self.assertNotIn("-a", cmd)
+        self.assertNotIn("-s", cmd)
+        self.assertNotIn("-c", cmd)
+        self._dry(args + ["--unsafe-full-access", "--confirm-unsafe"], 2)
+        self._dry(self._args("claude") + flags, 2)
+        fake = self._mock_streaming(stdout_text=json.dumps({"type": "thread.started", "thread_id": self.SID}))
+        with mock.patch.object(delegate, "_run_subprocess_streaming", side_effect=fake):
+            code, data = self._run_cli(args + ["--ephemeral", "--skip-git-repo-check"])
+        self.assertEqual(code, 0)
+        for record in (data, json.loads(Path(data["artifacts"]["receipt"]).read_text(encoding="utf-8"))):
+            self.assertTrue(record["ephemeral"] and record["codex_approve_for_me"] and record["skip_git_repo_check"])
+            self.assertFalse(record["resumable"])
+
+    def test_new_soft_denials(self):
+        lines = ["configured to ask a human for approval", "Immediately rejects approval requests",
+                 "Sandbox provisioning failed", "Not inside a trusted directory"]
+        self.assertEqual(delegate.extract_soft_denied_warnings("\n".join(lines)), lines)
+
+    def test_continuations_inherit_receipt_and_reject_mismatch(self):
+        for action in ("fork", "resume"):
+            path = self._receipt(skip_git_repo_check=True)
+            args = [action, "--receipt", path, "--spec-text", "continue"]
+            plan = self._dry(args)
+            self.assertTrue(plan["receipt_verified"])
+            self.assertEqual(plan["mode"], "workspace-write")
+            self.assertEqual(plan["sandbox_enforcement"], "os_sandbox")
+            self.assertEqual(plan["command"][1:9], ["exec", "-C", str(self.work_dir), "-s", "workspace-write",
+                                                    "-c", 'approval_policy="never"', action])
+            self.assertEqual(plan["command"][-2:], [self.SID, "-"])
+            self.assertIn("--skip-git-repo-check", plan["command"])
+            for flag, value in (("--backend", "claude"), ("--cwd", str(self.tmp_path)),
+                                ("--session-id", "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")):
+                blocked = self._dry(args + [flag, value], 2)
+                self.assertEqual(blocked["failure_category"], "guardrail_blocked")
+            for tail in ([], ["--backend", "codex"], ["--backend", "codex", "--cwd", str(self.work_dir)]):
+                self.assertEqual(self._dry([action, "--spec-text", "check", *tail], 2)["failure_category"],
+                                 "guardrail_blocked")
+            self._receipt(high_cost_tier=True, unsafe_full_access=True, sandbox_enforcement="disabled_unsafe")
+            self._dry(args + ["--model", "example", "--confirm-unsafe"], 2)
+            self._dry(args + ["--confirm-high-tier"], 2)
+            self._dry(args + ["--confirm-high-tier", "--confirm-unsafe"])
+            self._receipt(skip_git_repo_check="false")
+            self.assertEqual(self._dry(args, 2)["failure_category"], "invalid_receipt")
+
+    def test_non_codex_receipt_autofill_and_downgrade(self):
+        for backend in ("dsh", "antigravity", "claude"):
+            path = self._receipt(backend=backend, unsafe_full_access=True, sandbox_enforcement="disabled_unsafe")
+            args = ["resume", "--receipt", path, "--spec-text", "review"]
+            self._dry(args, 2)
+            result = self._dry(args + ["--mode", "read-only"])
+            self.assertEqual(result["backend"], backend)
+            self.assertFalse(result["unsafe_full_access"])
+            args[0] = "fork"
+            result = self._dry(args + ["--mode", "read-only"], 0 if backend == "claude" else 2)
+            if backend == "claude":
+                self.assertEqual(result["command"][1:5], ["-p", "--resume", self.SID, "--fork-session"])
+
+    def test_codex_images_worktrees_and_schema(self):
+        files = [self.tmp_path / name for name in ("a.png", "b.png")]
+        for path in files:
+            path.touch()
+        for action in ("run", "resume", "fork"):
+            args = self._args(action=action)
+            if action != "run":
+                args += ["--session-id", self.SID]
+                for invalid in (["--add-dir", str(self.tmp_path)], ["--worktree", "name"]):
+                    self._dry(args + invalid, 2)
+            self._dry(args + ["--worktree"], 2 if action == "resume" else 0)
+            self._dry(args + ["--worktree", "--ephemeral"], 2)
+            comma = self.tmp_path / "a,b.png"
+            comma.touch()
+            self._dry(args + ["-i", str(comma)], 2)
+            flags = ["--skip-git-repo-check", "--ephemeral"]
+            cmd = self._dry(args + flags + ["--image", str(files[0]), "-i", str(files[1]),
+                                          "--output-schema", str(self.spec_file), "--effort", "low", "--model", "demo"])["command"]
+            self.assertEqual(cmd[cmd.index("--json") - 2], "-i")
+            self.assertEqual(cmd[-1], "-")
+            self.assertTrue(all(flag in cmd for flag in flags + ["--output-schema", "-m", "-c"]))
+            self.assertEqual([cmd[i + 1] for i, token in enumerate(cmd) if token == "-i"], list(map(str, files)))
+        for bad in (self.tmp_path, self.tmp_path / "missing.png"):
+            self._dry(self._args() + ["--image", str(bad)], 2)
+        for backend in ("claude", "antigravity", "dsh"):
+            self._dry(self._args(backend) + ["--image", str(files[0])], 2)
+            if backend != "claude":
+                self._dry(self._args(backend) + ["--ephemeral"], 2)
+
+    def test_review_selection_and_devnull(self):
+        args = ["review", "--cwd", str(self.work_dir)]
+        for target in (["--uncommitted"], ["--base", "main"], ["--commit", "abcdef", "--title", "test"]):
+            data = self._dry(args + target)
+            self.assertFalse(data["uses_stdin"])
+            self.assertEqual(data["command"][1:9], ["exec", "-s", "read-only", "-c",
+                                                    'approval_policy="never"', "review", "--json", "-o"])
+            self.assertEqual(data["command"][10:], target)
+            self.assertNotIn("-C", data["command"])
+            result = self._dry(args + target + ["--spec-text", "check"], 2)
+            self.assertIn("run --mode read-only", result["error"])
+        for invalid in ([], ["--base", "x", "--uncommitted"], ["--title", "a"],
+                        ["--backend", "claude", "--uncommitted"], ["--uncommitted", "-i", str(self.spec_file)],
+                        ["--base", "x", "--output-schema", str(self.spec_file)]):
+            self._dry(args + invalid, 2)
+        self._dry(args + ["--uncommitted", "--worktree"], 2)
+        for value in ("--help", " ", "bad\ntitle"):
+            self._dry(args + ["--commit", "abc", "--title=" + value], 2)
+        custom = self._dry(args + ["--spec-file", str(self.spec_file), "--ephemeral"])
+        self.assertTrue(custom["uses_stdin"])
+        self.assertEqual(custom["command"][-1], "-")
+
+    def test_fork_never_reuses_parent_id(self):
+        for backend in ("claude", "codex"):
+            args = self._args(backend, "fork") + ["--session-id", self.SID]
+            for sid in (None, self.SID, "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"):
+                fake = self._mock_streaming(stdout_text=json.dumps({"type": "result" if backend == "claude" else "thread.started",
+                                                                     "session_id": sid, "result": "done"}))
+                with mock.patch.object(delegate, "_run_subprocess_streaming", side_effect=fake):
+                    code, body = self._run_cli(args)
+                self.assertEqual(code, 0)
+                self.assertEqual(body["session_id"], None if sid == self.SID else sid)
+                self.assertEqual(body["resumable"], bool(sid and sid != self.SID))
+
+    def test_input_aliases_default_timeout_and_empty_specs(self):
+        for alias in ("--run-dir", "--out-dir"):
+            result = self._dry(["run", "--backend", "codex", "--cwd", str(self.work_dir),
+                                "--prompt-file", str(self.spec_file), alias, str(self.tmp_path),
+                                "--sandbox", "workspace-write", "--stream-stderr"])
+            self.assertEqual(Path(result["artifacts"]["scratch_dir"]).parent, self.tmp_path)
+            self.assertEqual(result["mode"], "workspace-write")
+            self.assertEqual(result["timeout"], 1800)
+        self.assertEqual(self._dry(self._args() + ["--timeout", "0"])["timeout"], 0)
+        self._dry(self._args() + ["--prompt-file", str(self.spec_file)], 2)
+        self._dry(self._args() + ["--spec-text", "  "], 2)
+        for flag in ("--stream-stderr", "--stream-progress"):
+            self.assertTrue(self._dry(self._args("dsh") + [flag])["dsh_config"]["stream_stderr"])
+
+    def test_depth_guard_all_actions_and_invalid_env(self):
+        with mock.patch.dict(os.environ, {"DELEGATE_AGENT_DEPTH": "1", "DELEGATE_AGENT_MAX_DEPTH": "1"}):
+            for args in (["run"], ["resume"], ["fork"], ["review"], ["batch", "--manifest", "absent"]):
+                self.assertEqual(self._dry(args, 2)["failure_category"], "recursion_blocked")
+            self._dry(self._args() + ["--allow-nested"])
+            self.assertEqual(self._run_cli(["status"])[0], 0)
+        for name in ("DELEGATE_AGENT_DEPTH", "DELEGATE_AGENT_MAX_DEPTH"):
+            for value in ("bad", "", " ", "-1", "1.5", "0" if name.endswith("MAX_DEPTH") else "-2"):
+                with mock.patch.dict(os.environ, {name: value}):
+                    result = self._dry(self._args() + ["--allow-nested"], 2)
+                    self.assertEqual(result["failure_category"], "recursion_blocked")
+        with mock.patch.dict(os.environ, {"DELEGATE_AGENT_DEPTH": "1", "DELEGATE_AGENT_MAX_DEPTH": "2"}):
+            for backend in ("codex", "claude", "antigravity"):
+                fake = self._mock_streaming(stdout_text='{"type":"result","result":"ok","status":"SUCCESS"}')
+                with mock.patch.object(delegate, "_run_subprocess_streaming", side_effect=fake) as runner:
+                    code, data = self._run_cli(self._args(backend))
+                self.assertEqual(code, 0)
+                env = runner.call_args.kwargs["env"]
+                self.assertEqual(env["DELEGATE_AGENT_DEPTH"], "2")
+                self.assertEqual(env["DELEGATE_AGENT_BACKEND"], backend)
+                self.assertEqual(env["DELEGATE_AGENT_CALLER_RUN_ID"], data["run_id"])
+            self.assertEqual(os.environ["DELEGATE_AGENT_DEPTH"], "1")
+
+    def test_windows_claude_unwrap_and_fallback(self):
+        shim = self.tmp_path / "claude.cmd"
+        shim.touch()
+        kwargs = dict(is_windows=True, path_env=str(self.tmp_path), pathext=".CMD")
+        self.assertEqual(delegate.resolve_binary("claude", **kwargs), str(shim))
+        native = self.tmp_path / "node_modules/@anthropic-ai/claude-code/bin/claude.exe"
+        native.parent.mkdir(parents=True)
+        native.touch()
+        self.assertEqual(delegate.resolve_binary("claude", **kwargs), str(native))
+        self.assertEqual(delegate.resolve_binary("claude", str(shim), **kwargs), str(shim))
+        self.assertEqual(delegate.resolve_binary("claude", "claude.cmd", **kwargs), str(shim))
+        wrapper = self.tmp_path / "custom.bat"
+        wrapper.touch()
+        self.assertEqual(delegate.resolve_binary("claude", str(wrapper), **kwargs), str(wrapper))
+        self.assertEqual(delegate.resolve_binary("codex", str(shim), **kwargs), str(shim))
+
+    def test_claude_flags_and_schema_validation(self):
+        path = self.tmp_path / "schema.json"
+        path.write_text('{ "type": "object" }', encoding="utf-8")
+        args = self._args("claude") + ["--output-schema", str(path), "--ephemeral", "--max-budget-usd",
+                                      "1.5", "--fallback-model", "example", "--claude-restricted"]
+        plan = delegate.prepare_run(delegate.build_parser().parse_args(args))
+        cmd = plan.cmd
+        self.assertEqual(cmd[cmd.index("--output-format") + 1:cmd.index("--output-format") + 3], ["stream-json", "--verbose"])
+        self.assertEqual(cmd[cmd.index("--json-schema") + 1], '{"type":"object"}')
+        self.assertEqual(cmd[cmd.index("--max-budget-usd") + 1], "1.5")
+        self.assertIn("--no-session-persistence", cmd)
+        self.assertIn("--restricted", cmd)
+        self.assertIn("--fallback-model", cmd)
+        self._dry(args + ["--unsafe-full-access", "--confirm-unsafe"], 2)
+        for bad in ("[1]", "{", '{"bad":NaN}'):
+            path.write_text(bad, encoding="utf-8")
+            self._dry(args, 2)
+        for bad in ("0", "-1", "nan", "inf"):
+            self._dry(self._args("claude") + ["--max-budget-usd", bad], 2)
+        self._dry(self._args("claude") + ["--fallback-model", " "], 2)
+        for flags in (["--fallback-model", "example"], ["--max-budget-usd", "1"], ["--claude-restricted"]):
+            self._dry(self._args() + flags, 2)
+
+
+    # Real local subprocesses, failure recovery and registry
+    def _events(self, events):
+        return "\n".join(json.dumps(event) for event in events)
+
+    def test_codex_truncated_503_timeout_and_cancel_salvage(self):
+        command = {"type": "command_execution", "id": "x", "command": "test " * 80}
+        message = "partial " * 120
+        events = [{"type": "thread.started", "thread_id": self.SID}, {"type": "turn.started"},
+                  {"type": "item.started", "item": command}, {"type": "item.completed", "item": command},
+                  {"type": "item.completed", "item": {"type": "file_change", "changes": [{"path": "first"}]}},
+                  {"type": "item.completed", "item": {"type": "patch_apply", "changes": {"first": {}, "second": {}}}},
+                  {"type": "item.completed", "item": {"type": "agent_message", "text": message}},
+                  {"type": "turn.completed", "usage": {"tokens": 13}}, {"type": "turn.failed", "error": {"message": "503"}}]
+        for expected, status in ((1, "error"), (124, "timeout"), (130, "cancelled")):
+            fake = self._mock_streaming(stdout_text=self._events(events) + '\n{"truncated":',
+                                        timed_out=expected == 124, cancelled=expected == 130,
+                                        exit_code=1, final_file_text="")
+            with mock.patch.object(delegate, "_run_subprocess_streaming", side_effect=fake):
+                code, body = self._run_cli(self._args())
+            self.assertEqual(code, expected)
+            self.assertEqual(body["status"], status)
+            self.assertTrue(body["resumable"])
+            self.assertEqual(body["session_id"], self.SID)
+            self.assertEqual(body["usage"], {"tokens": 13})
+            self.assertEqual(body["final_message_preview"], message.strip())
+            artifacts = body["artifacts"]
+            self.assertEqual(Path(artifacts["final_message"]).read_text(encoding="utf-8"), message.strip())
+            self.assertEqual(json.loads(Path(artifacts["receipt"]).read_text(encoding="utf-8"))["session_id"], self.SID)
+            self.assertEqual(body["activity_summary"], dict(event_count=len(events), command_count=1,
+                                                            files_changed=["first", "second"], files_changed_count=2))
+            _, live = self._run_cli(["status", "--run-id", body["run_id"]])
+            self.assertEqual(live["state"], status)
+            self.assertEqual(live["turn_count"], 1)
+            self.assertEqual(len(live["recent_activity"]), 8)
+            self.assertLessEqual(len(live["last_agent_message"]), 500)
+            self.assertLessEqual(len(live["last_command"]), 200)
+
+    def test_file_count_deduplicates_beyond_cap(self):
+        activity = stream_monitor.Activity("codex")
+        for _ in range(2):
+            activity.event({"type": "item.completed", "item": {
+                "type": "file_change", "changes": [{"path": str(i)} for i in range(60)]}})
+        self.assertEqual(activity.fields["files_changed_count"], 60)
+        self.assertEqual(len(activity.fields["files_changed"]), 50)
+
+    def test_claude_stream_and_interrupted_assistant(self):
+        events = [{"type": "system", "subtype": "init", "session_id": "claude-session"},
+                  {"type": "assistant", "message": {"content": [
+                      {"type": "text", "text": "working"},
+                      {"type": "tool_use", "name": "Bash", "input": {"command": "test"}},
+                      {"type": "tool_use", "name": "Edit", "input": {"file_path": "edited.py"}}]}}]
+        for final in (None, False, True):
+            stream = list(events)
+            if final is not None:
+                stream.append({"type": "result", "is_error": final, "result": "done", "usage": {"output_tokens": 5}})
+            fake = self._mock_streaming(stdout_text=self._events(stream), exit_code=1 if final is None else 0)
+            with mock.patch.object(delegate, "_run_subprocess_streaming", side_effect=fake):
+                code, body = self._run_cli(self._args("claude"))
+            self.assertEqual(code, 0 if final is False else 1)
+            self.assertEqual(body["session_id"], "claude-session")
+            self.assertEqual(body["final_message_preview"], "working" if final is None else "done")
+            if final is not None:
+                self.assertEqual(body["usage"], {"output_tokens": 5})
+            self.assertTrue(body["artifacts"]["raw_stdout"].endswith(".jsonl"))
+            self.assertEqual(body["activity_summary"]["command_count"], 1)
+            self.assertEqual(body["activity_summary"]["files_changed"], ["edited.py"])
+
+    def test_real_stream_bytes_progress_heartbeat_and_status_selectors(self):
+        # Wait inside the fake worker for its live session to appear before sending final output.
+        script = r"""
+import json, os, sys, time
+from pathlib import Path
+status = Path(sys.argv[1])
+sid = sys.argv[2]
+assert os.environ["DELEGATE_AGENT_DEPTH"] == "1"
+assert os.environ["DELEGATE_AGENT_BACKEND"] == "codex"
+assert "Inspect" in sys.stdin.read()
+sys.stdout.buffer.write((json.dumps(dict(type="thread.started", thread_id=sid)) + "\r\n").encode())
+sys.stdout.flush()
+sys.stderr.buffer.write(b"\xff" * 180000)
+sys.stderr.flush()
+for _ in range(300):
+    current = json.loads(status.read_text(encoding="utf-8"))
+    if current["state"] == "running" and current["session_id"] == sid and current["pid"] == os.getpid():
+        assert current["run_id"] == os.environ["DELEGATE_AGENT_CALLER_RUN_ID"]
+        break
+    time.sleep(.01)
+else:
+    raise RuntimeError("missing live heartbeat")
+sys.stdout.buffer.write(b'{"type":"item.completed","item":{"type":"agent_message","text":"ready"}}')
+"""
+        def command(**kwargs):
+            status = kwargs["final_message_path"].with_name("codex-status.json")
+            return [sys.executable, "-X", "utf8", "-c", script, str(status), self.SID], kwargs["spec_text"]
+
+        progress = io.StringIO()
+        with mock.patch.object(delegate, "build_command", side_effect=command), contextlib.redirect_stderr(progress):
+            code, data = self._run_cli(self._args() + ["--stream-progress", "--timeout", "10"])
+        self.assertEqual(code, 0, data)
+        self.assertIn("[codex ", progress.getvalue())
+        self.assertIn(self.SID, progress.getvalue())
+        self.assertEqual(data["final_message_preview"], "ready")
+        artifacts = data["artifacts"]
+        self.assertEqual(Path(artifacts["raw_stderr"]).read_bytes(), b"\xff" * 180000)
+        self.assertIn(b"\r\n", Path(artifacts["raw_stdout"]).read_bytes())
+        for flag, value in (("--run-id", data["run_id"]), ("--run-dir", artifacts["scratch_dir"]),
+                            ("--status-file", artifacts["status_file"])):
+            code, detail = self._run_cli(["status", flag, value])
+            self.assertEqual(code, 0)
+            self.assertFalse(detail["alive"])
+            self.assertEqual(detail["event_count"], 2)
+            self.assertEqual(detail["state"], "completed")
+        self.assertEqual(self._run_cli(["status", "--running-only"])[1]["runs"], [])
+
+    def test_real_timeout_after_session_keeps_receipt(self):
+        event = json.dumps({"type": "thread.started", "thread_id": self.SID})
+        script = f"import time; print({event!r}, flush=True); time.sleep(30)"
+        with mock.patch.object(delegate, "build_command", return_value=([sys.executable, "-c", script], None)):
+            code, data = self._run_cli(self._args() + ["--timeout", "1"])
+        self.assertEqual(code, 124)
+        self.assertTrue(data["resumable"] and data["process_tree_terminated"])
+        self.assertTrue(Path(data["artifacts"]["receipt"]).is_file())
+        self.assertEqual(self._run_cli(["status"])[1]["runs"][0]["state"], "timeout")
+
+    def test_registry_limit_activity_and_io_failures(self):
+        self.assertTrue(stream_monitor.alive(os.getpid()))
+        self.assertFalse(stream_monitor.alive(-1))
+        for index in range(32):
+            stream_monitor.register(dict(run_id=str(index), artifacts={}, pid=os.getpid(),
+                                         state="running" if index == 28 else "completed"))
+        self.assertEqual(len(stream_monitor.recent_runs()), 30)
+        self.assertEqual(len(self._run_cli(["status"])[1]["runs"]), 10)
+        self.assertEqual(self._run_cli(["status", "--running-only", "--limit", "1"])[1]["runs"][0]["run_id"], "28")
+        self.assertEqual(self._run_cli(["status", "--run-id", "missing"])[0], 2)
+        stream_monitor.registry_path().write_text("[broken", encoding="utf-8")
+        self.assertEqual(self._run_cli(["status"])[1]["runs"], [])
+        with mock.patch.dict(os.environ, {"DELEGATE_AGENT_STATE_DIR": str(self.spec_file)}), \
+             mock.patch.object(delegate, "_run_subprocess_streaming", side_effect=self._mock_streaming(
+                 stdout_text='{"type":"turn.completed"}')):
+            self.assertEqual(self._run_cli(self._args())[0], 0)
+
+    def test_atomic_status_retries_and_cleans_temp(self):
+        target = self.tmp_path / "status.json"
+        original = os.replace
+        with mock.patch.object(os, "replace", side_effect=[PermissionError(), None]) as replacement:
+            stream_monitor.atomic_json(target, {})
+            self.assertEqual(replacement.call_count, 2)
+        with mock.patch.object(os, "replace", side_effect=PermissionError()), self.assertRaises(PermissionError):
+            stream_monitor.atomic_json(target, {})
+        self.assertEqual(list(self.tmp_path.glob("*.tmp")), [])
+        self.assertIs(os.replace, original)
+
+
+    def _job(self, **kwargs):
+        return dict({"backend": "codex", "cwd": str(self.work_dir), "spec_text": "private task",
+                     "binary": sys.executable}, **kwargs)
+
+    def _batch(self, manifest, *flags, allow_test_binary=True):
+        # The offline fixture uses sys.executable as an explicit binary override.
+        options = ["--allow-manifest-overrides"] if allow_test_binary else []
+        with mock.patch.object(sys, "stdin", io.StringIO(json.dumps(manifest))):
+            return self._run_cli(["batch", "--manifest", "-", "--scratch-dir", str(self.tmp_path / "batches"),
+                                  *options, *flags])
+
+    def test_batch_plans_mixed_actions_and_zero_side_effects(self):
+        receipt = self._receipt()
+        jobs = [self._job(backend="antigravity"), {"action": "review", "cwd": str(self.work_dir), "base": "main"},
+                {"action": "resume", "receipt": receipt, "spec_text": "go"},
+                {"action": "fork", "receipt": receipt, "spec_text": "next", "worktree": True}, self._job(backend="dsh", dsh_goal=True)]
+        manifest = {"jobs": jobs, "max_concurrency": 2}
+        code, body = self._batch(manifest, "--dry-run")
+        self.assertEqual(code, 0, body)
+        self.assertTrue(body["dry_run"])
+        self.assertEqual(body["max_concurrency"], 2)
+        self.assertEqual([j["id"] for j in body["jobs"]], [f"job-{i}" for i in range(1, 6)])
+        self.assertNotIn("private task", json.dumps(body))
+        path = self.tmp_path / "jobs.json"
+        path.write_text(json.dumps(manifest), encoding="utf-8-sig")
+        code, body = self._run_cli(["batch", "--manifest", str(path), "--max-concurrency", "5",
+                                    "--allow-manifest-overrides", "--dry-run"])
+        self.assertEqual(code, 0)
+        self.assertEqual(body["max_concurrency"], 5)
+        self.assertFalse((self.tmp_path / "batches").exists())
+        self.assertFalse(stream_monitor.registry_path().exists())
+
+    def test_batch_all_jobs_validated_before_any_worker(self):
+        bad_jobs = [self._job(typo=True), self._job(unsafe_full_access=True), self._job(cwd="."),
+                    self._job(backend="claude", image=str(self.spec_file)), self._job(effort="max"),
+                    self._job(binary=str(self.tmp_path / "missing")), self._job(spec_text=" "),
+                    self._job(allow_nested=True), self._job(confirm_unsafe="false"), self._job(action="batch"),
+                    self._job(timeout=True), self._job(mode="other"), self._job(spec_file="-")]
+        bad_batches = [[], {}, {"jobs": [self._job()], "max_concurrency": 0}, [1], [self._job(id="X"), self._job(id="x")]]
+        for slug in ("../escape", ".", "NUL", "aux.txt", "a/b", "batch-status.json", ""):
+            bad_batches.append([self._job(id=slug)])
+        with mock.patch.object(delegate, "execute_run") as execute:
+            for manifest in bad_batches + [[self._job(), job] for job in bad_jobs]:
+                code, data = self._batch(manifest)
+                self.assertEqual(code, 2, manifest)
+                self.assertFalse(data["ok"])
+            with mock.patch.object(delegate, "validate_argv_for_executable", side_effect=[None, delegate.GuardrailError("unsafe")]):
+                self.assertEqual(self._batch([self._job(), self._job()])[0], 2)
+            with mock.patch.object(dsh_sdk, "discover_default_model_config_detailed", return_value=("test", "test-max", False)):
+                self.assertEqual(self._batch([self._job(), self._job(backend="dsh")])[0], 2)
+            execute.assert_not_called()
+        self.assertFalse((self.tmp_path / "batches").exists())
+
+    def test_batch_overlapping_writers_and_isolation_options(self):
+        nested = self.work_dir / "nested"
+        nested.mkdir()
+        sibling = self.tmp_path / "project-two"
+        sibling.mkdir()
+        writer = self._job(mode="workspace-write")
+        for target in (self.work_dir, nested, self.tmp_path):
+            jobs = [writer, self._job(cwd=str(target), unsafe_full_access=True, confirm_unsafe=True)]
+            code, result = self._batch(jobs, "--dry-run", "--confirm-unsafe")
+            self.assertEqual(code, 2)
+            self.assertEqual(result["failure_category"], "concurrent_write_conflict")
+            self.assertEqual(self._batch(jobs, "--dry-run", "--confirm-unsafe", "--allow-shared-write-cwd")[0], 0)
+        for other in (self._job(), dict(writer, cwd=str(sibling)), dict(writer, worktree=True),
+                      self._job(action="review")):
+            self.assertEqual(self._batch([writer, other], "--dry-run")[0], 0)
+
+    def test_batch_parallelism_artifacts_and_registry(self):
+        barrier = threading.Barrier(2, timeout=5)
+        def run(cmd, **kw):
+            barrier.wait()
+            backend = kw["env"]["DELEGATE_AGENT_BACKEND"]
+            self.assertEqual(kw["env"]["DELEGATE_AGENT_DEPTH"], "1")
+            return self._mock_streaming(stdout_text=json.dumps({
+                "type": "result", "status": "SUCCESS", "result": "ok", "response": "ok", "session_id": backend
+            }))(cmd, **kw)
+        with mock.patch.object(delegate, "_run_subprocess_streaming", side_effect=run):
+            code, body = self._batch([self._job(backend="claude", id="alpha"), self._job(backend="antigravity")],
+                                     "--max-concurrency", "2")
+        self.assertEqual(code, 0, body)
+        self.assertEqual(body["succeeded"], 2)
+        self.assertEqual(body["status"], "success")
+        self.assertEqual([j["id"] for j in body["jobs"]], ["alpha", "job-2"])
+        root = Path(body["artifacts"]["scratch_dir"])
+        for job in body["jobs"]:
+            self.assertEqual(job["final_message_preview"], "ok")
+            for name in ("receipt.json", "status.json", "final.md"):
+                self.assertTrue((root / job["id"] / name).is_file())
+        _, recent = self._run_cli(["status"])
+        self.assertEqual({row["backend"] for row in recent["runs"]}, {"batch", "antigravity", "claude"})
+        self.assertEqual(self._run_cli(["status", "--run-dir", str(root)])[1]["status"], "success")
+
+    def test_batch_fail_fast_and_partial_results(self):
+        for fail_fast in (True, False):
+            calls = []
+            def run(cmd, **kwargs):
+                calls.append(kwargs["stdin_payload"])
+                return self._mock_streaming(stdout_text='{"type":"turn.completed"}',
+                                            exit_code=int(len(calls) == 1))(cmd, **kwargs)
+            flags = ["--fail-fast"] if fail_fast else []
+            with mock.patch.object(delegate, "_run_subprocess_streaming", side_effect=run):
+                code, result = self._batch([self._job(), self._job(), self._job()], "--max-concurrency", "1", *flags)
+            self.assertEqual(code, 1)
+            self.assertEqual(result["status"], "error" if fail_fast else "partial_failure")
+            self.assertEqual(result["failed"], 1)
+            self.assertEqual(result["skipped"], 2 if fail_fast else 0)
+            self.assertEqual(len(calls), 1 if fail_fast else 3)
+            self.assertEqual(result["jobs"][-1]["status"], "skipped" if fail_fast else "success")
+
+
+    def test_batch_fail_fast_finishes_running_sibling(self):
+        entered = threading.Barrier(2, timeout=5)
+        failed = threading.Event()
+        calls = []
+
+        def execute(plan):
+            calls.append(plan.spec)
+            entered.wait()
+            if plan.spec == "fail":
+                failed.set()
+                return dict(ok=False, status="error"), 1
+            self.assertTrue(failed.wait(timeout=5))
+            return dict(ok=True, status="success"), 0
+
+        with mock.patch.object(delegate, "execute_run", side_effect=execute):
+            code, body = self._batch([self._job(spec_text=s) for s in ("fail", "running", "queued")],
+                                     "--max-concurrency", "2", "--fail-fast")
+        self.assertEqual(code, 1)
+        self.assertCountEqual(calls, ["fail", "running"])
+        self.assertEqual([j["status"] for j in body["jobs"]], ["error", "success", "skipped"])
+
+    def test_live_claude_ndjson_and_legacy_pretty_json(self):
+        events = [{"type": "system", "subtype": "init", "session_id": "example"},
+                  {"type": "assistant", "message": {"content": [{"type": "text", "text": "draft"}]}},
+                  {"type": "result", "result": "finished", "is_error": False,
+                   "usage": {"input_tokens": 23}, "total_cost_usd": 0.02}]
+        for raw in (self._events(events), json.dumps(dict(events[-1], session_id="example"), indent=2)):
+            cmd = [sys.executable, "-c", f"print({raw!r})"]
+            with mock.patch.object(delegate, "build_command", return_value=(cmd, None)), \
+                 contextlib.redirect_stderr(io.StringIO()) as progress:
+                code, data = self._run_cli(self._args("claude") + ["--stream-stderr"])
+            self.assertEqual(code, 0, data)
+            self.assertIn("[claude ", progress.getvalue())
+            self.assertEqual(data["session_id"], "example")
+            self.assertEqual(data["final_message_preview"], "finished")
+            self.assertEqual(data["usage"], {"total_cost_usd": 0.02, "tokens": {"input_tokens": 23}})
+
+    def test_status_live_merge_quiet_worker_and_invalid_selectors(self):
+        path = self.tmp_path / "codex-status.json"
+        beat = stream_monitor.Heartbeat("abc", "codex", "run", self.work_dir,
+                                       {"status_file": str(path), "scratch_dir": str(self.tmp_path)})
+        beat.publish("running")
+        beat.line(json.dumps({"type": "thread.started", "thread_id": self.SID}))
+        beat.line(json.dumps({"type": "item.started", "item": {"type": "command_execution", "command": "test"}}))
+        beat.last -= 2
+        beat.publish()
+        code, data = self._run_cli(["status", "--running-only"])
+        self.assertEqual(code, 0)
+        self.assertEqual(data["runs"][0]["last_command"], "test")
+        self.assertTrue(data["runs"][0]["alive"])
+        self.assertEqual(data["runs"][0]["session_id"], self.SID)
+        for flags in (["--limit", "0"], ["--run-dir", str(self.work_dir)], ["--status-file", str(self.spec_file)],
+                      ["--run-id", "abc", "--status-file", str(path)]):
+            self.assertEqual(self._run_cli(["status", *flags])[0], 2)
+
+
+    def test_continuation_launch_permissions_and_receipt(self):
+        fake = self._mock_streaming(stdout_text='{"type":"turn.completed"}')
+        for action in ("resume", "fork"):
+            path = self._receipt()
+            args = self._args(action=action) + ["--receipt", path]
+            for mode in ("read-only", "workspace-write"):
+                with mock.patch.object(delegate, "_run_subprocess_streaming", side_effect=fake) as proc:
+                    code, body = self._run_cli(args + ["--mode", mode])
+                self.assertEqual(code, 0, body)
+                cmd = proc.call_args.args[0]
+                self.assertEqual(cmd[1:9], ["exec", "-C", str(self.work_dir), "-s", mode, "-c",
+                                             'approval_policy="never"', action])
+                receipt = json.loads(Path(body["artifacts"]["receipt"]).read_text(encoding="utf-8"))
+                for record in (body, receipt):
+                    self.assertEqual(record["requested_mode"], mode)
+                    self.assertEqual(record["backend_permission_mode"], mode)
+                    self.assertEqual(record["sandbox_enforcement"], "os_sandbox")
+            self._receipt(unsafe_full_access=True, sandbox_enforcement="disabled_unsafe")
+            self._dry(args, 2)
+            self.assertEqual(self._dry(args + ["--mode", "read-only"])["mode"], "read-only")
+            unsafe = self._dry(args + ["--confirm-unsafe"])
+            self.assertTrue(unsafe["unsafe_full_access"])
+            self.assertIn("--dangerously-bypass-approvals-and-sandbox", unsafe["command"])
+            self._receipt(requested_mode="inherited_unverified")
+            self.assertEqual(self._dry(args)["mode"], "read-only")
+
+    def test_receipt_consistency_and_legacy(self):
+        args = ["resume", "--spec-text", "check", "--receipt"]
+        for invalid in (dict(ephemeral=True), dict(resumable=False), dict(unsafe_full_access=True),
+                        dict(unsafe_full_access=True, sandbox_enforcement="os_sandbox"),
+                        dict(unsafe_full_access=False, sandbox_enforcement="disabled_unsafe"),
+                        *(dict(unsafe_full_access=False, backend_permission_mode=v)
+                          for v in ("danger-full-access", "bypassPermissions", "dangerously-skip-permissions"))):
+            result = self._dry(args + [self._receipt(**invalid), "--confirm-unsafe"], 2)
+            self.assertEqual(result["failure_category"], "invalid_receipt")
+        self.assertTrue(self._dry(args + [self._receipt()])["receipt_verified"])
+        legacy = self._receipt(requested_mode=None, backend_permission_mode="workspace-write")
+        self.assertEqual(self._dry(args + [legacy])["mode"], "workspace-write")
+        mismatch = self._receipt(requested_mode="read-only", backend_permission_mode="workspace-write")
+        self.assertEqual(self._dry(args + [mismatch], 2)["failure_category"], "invalid_receipt")
+
+    def test_refuse_invalid_output_and_session_ids(self):
+        for stdout in ("not json", "{}", '{"bad":', '{"type":null}'):
+            for trusted in (None, "complete"):
+                fake = self._mock_streaming(stdout_text=stdout, final_file_text=trusted)
+                with mock.patch.object(delegate, "_run_subprocess_streaming", side_effect=fake):
+                    code, data = self._run_cli(self._args())
+                self.assertEqual(code, 0 if trusted else 1, data)
+                self.assertEqual(data["final_message_preview"], trusted or "")
+        for backend, event in (("codex", {"type": "thread.started", "thread_id": "invalid"}),
+                               ("claude", {"type": "result", "session_id": "--last", "result": "done"})):
+            fake = self._mock_streaming(stdout_text=json.dumps(event))
+            with mock.patch.object(delegate, "_run_subprocess_streaming", side_effect=fake):
+                _, body = self._run_cli(self._args(backend))
+            self.assertFalse(body["resumable"])
+            self.assertIsNone(body["session_id"])
+
+    def test_interruption_survives_receipt_failure(self):
+        real_write = stream_monitor.atomic_json
+
+        def write(path, data):
+            if path.name.endswith("receipt.json"):
+                raise OSError("no space")
+            real_write(path, data)
+
+        for timeout in (True, False):
+            fake = self._mock_streaming(stdout_text=json.dumps({"type": "thread.started", "thread_id": self.SID}),
+                                        exit_code=None, timed_out=timeout, cancelled=not timeout)
+            with mock.patch.object(stream_monitor, "atomic_json", side_effect=write), \
+                 mock.patch.object(delegate, "_run_subprocess_streaming", side_effect=fake):
+                code, data = self._run_cli(self._args())
+            self.assertEqual(code, 124 if timeout else 130)
+            self.assertEqual(data["failure_category"], "timeout" if timeout else "cancelled")
+            self.assertIn("no space", data["receipt_error"])
+
+    def test_timeout_bound_and_cleanup_before_wait(self):
+        with mock.patch.object(subprocess, "Popen") as popen:
+            for val in ("9" * 351, str(365 * 86400 + 1), "-1"):
+                self.assertEqual(self._run_cli(self._args() + ["--timeout", val])[0], 2)
+            popen.assert_not_called()
+        proc = mock.Mock(stdout=io.BytesIO(), stderr=io.BytesIO())
+        monitor = mock.Mock()
+        monitor.publish.side_effect = OSError("cannot publish")
+        stop = mock.Mock()
+        with self.assertRaises(OSError):
+            stream_monitor.pump(proc, io.BytesIO(), io.BytesIO(), 1, stop, monitor)
+        stop.assert_called_once_with(proc)
+        self.assertTrue(proc.stdout.closed and proc.stderr.closed)
+
+    def test_fallback_chain_confirmation_and_receipt(self):
+        args = self._args("claude") + ["--fallback-model"]
+        for value in ("a,,b", ",a", "a, ", "a, --help", "a, b-max, c"):
+            self._dry(args + [value], 2)
+        fake = self._mock_streaming(stdout_text='{"type":"result","session_id":"example","result":"ok"}')
+        with mock.patch.object(delegate, "_run_subprocess_streaming", side_effect=fake):
+            code, body = self._run_cli(args + ["a, b-max, c", "--confirm-high-tier"])
+        self.assertEqual(code, 0)
+        receipt = json.loads(Path(body["artifacts"]["receipt"]).read_text(encoding="utf-8"))
+        self.assertEqual(receipt["fallback_model"], "a,b-max,c")
+        self.assertTrue(receipt["high_cost_tier"])
+        self._dry(["resume", "--receipt", body["artifacts"]["receipt"], "--spec-text", "next"], 2)
+
+    def test_schema_requires_structured_result_and_redacts_preview_and_shim(self):
+        path = self.tmp_path / "schema.json"
+        path.write_text('{"description":"example&marker"}', encoding="utf-8")
+        args = self._args("claude") + ["--output-schema", str(path)]
+        self.assertNotIn("marker", json.dumps(self._dry(args)))
+        cmd = delegate.prepare_run(delegate.build_parser().parse_args(args)).cmd
+        with self.assertRaises(delegate.GuardrailError) as error:
+            delegate.validate_argv_for_executable("claude.cmd", cmd, backend="claude", spec_text="", is_windows=True)
+        self.assertNotIn("marker", str(error.exception))
+        for fields in ({}, {"structured_output": None}, {"structured_output": {}}, {"structured_output": [1]}):
+            event = dict(type="result", result="prose", **fields)
+            fake = self._mock_streaming(stdout_text=json.dumps(event))
+            with mock.patch.object(delegate, "_run_subprocess_streaming", side_effect=fake):
+                code, data = self._run_cli(args)
+            if fields.get("structured_output") is None:
+                self.assertEqual(code, 1)
+                self.assertTrue(data["protocol_error"])
+                self.assertFalse(data["final_message_preview"])
+            else:
+                self.assertEqual(code, 0)
+                self.assertEqual(json.loads(data["final_message_preview"]), fields["structured_output"])
+
+    def test_batch_privilege_gates(self):
+        for key in ("binary", "approval_hook", "dsh_patch"):
+            job = dict(backend="dsh", cwd=str(self.work_dir), spec_text="check")
+            job[key] = str(Path(__file__).resolve()) if key != "binary" else sys.executable
+            code, body = self._batch([job], "--dry-run", allow_test_binary=False)
+            self.assertEqual(code, 2)
+            self.assertIn("--allow-manifest-overrides", body["error"])
+            self.assertEqual(self._batch([job], "--dry-run")[0], 0)
+        for job, flag in ((self._job(unsafe_full_access=True), "--confirm-unsafe"),
+                          (self._job(effort="max"), "--confirm-high-tier"),
+                          (self._job(backend="claude", fallback_model="a,b-max"), "--confirm-high-tier")):
+            job[flag[2:].replace("-", "_")] = True
+            self.assertEqual(self._batch([job], "--dry-run")[0], 2)
+            self.assertEqual(self._batch([job], "--dry-run", flag)[0], 0)
+        path = self._receipt(unsafe_full_access=True, sandbox_enforcement="disabled_unsafe", high_cost_tier=True)
+        job = self._job(action="resume", receipt=path, confirm_unsafe=True, confirm_high_tier=True)
+        for flag in ("--confirm-unsafe", "--confirm-high-tier"):
+            self.assertEqual(self._batch([job], "--dry-run", flag)[0], 2)
+        self.assertEqual(self._batch([job], "--dry-run", "--confirm-unsafe", "--confirm-high-tier")[0], 0)
+        with mock.patch.object(dsh_sdk, "discover_default_model_config_detailed", return_value=("test", "a-max", False)):
+            self.assertEqual(self._batch([self._job(backend="dsh", confirm_high_tier=True)])[0], 2)
+
+    def test_batch_additional_write_conflicts(self):
+        writer = self._job(mode="workspace-write")
+        isolated = dict(writer, worktree=True, add_dir=str(self.work_dir))
+        named = dict(writer, backend="claude", worktree="topic")
+        for pair in ([writer, self._job(action="review", unsafe_full_access=True)],
+                     [writer, isolated], [isolated, dict(isolated, add_dir=[str(self.tmp_path)])], [named, named]):
+            code, data = self._batch(pair, "--confirm-unsafe", "--dry-run")
+            self.assertEqual(code, 2)
+            self.assertEqual(data["failure_category"], "concurrent_write_conflict")
+            self.assertEqual(self._batch(pair, "--confirm-unsafe", "--dry-run", "--allow-shared-write-cwd")[0], 0)
+        self.assertEqual(self._batch([named, dict(named, worktree="other")], "--dry-run")[0], 0)
+
+    def test_batch_resume_uses_launch_mode(self):
+        writer = self._job(mode="workspace-write")
+        resume = self._job(action="resume", session_id=self.SID)
+        prior = dict(resume, receipt=self._receipt())
+        for safe in (resume, dict(resume, mode="read-only"), dict(prior, mode="read-only")):
+            self.assertEqual(self._batch([writer, safe], "--dry-run")[0], 0)
+        for writable in (prior, dict(resume, mode="workspace-write"), dict(resume, unsafe_full_access=True)):
+            code, data = self._batch([writer, writable], "--confirm-unsafe", "--dry-run")
+            self.assertEqual(code, 2)
+            self.assertEqual(data["failure_category"], "concurrent_write_conflict")
+
+    def test_batch_interrupt_during_preflight(self):
+        with mock.patch.object(delegate, "prepare_batch", side_effect=KeyboardInterrupt):
+            code, data = self._batch([self._job()])
+        self.assertEqual(code, 130)
+        self.assertEqual(data["failure_category"], "cancelled")
+
+    def test_batch_interrupt_terminates_active_and_skips_waiting(self):
+        self._interrupt_batch("codex")
+
+    def test_batch_interrupt_cancels_sdk(self):
+        self._interrupt_batch("dsh")
+
+    def _interrupt_batch(self, backend):
+        registered = threading.Event()
+        real_add = stream_monitor.Cancellation.add
+        procs = []
+
+        def register(token, proc):
+            real_add(token, proc)
+            procs.append(proc)
+            registered.set()
+
+        def interrupt(*args, **kwargs):
+            self.assertTrue(registered.wait(5))
+            raise KeyboardInterrupt
+
+        job = self._job(backend=backend)
+        if backend == "dsh":
+            job.update(dsh_provider="test", model="test")
+        cmd = [sys.executable, "-B", "-c", "import time; time.sleep(20)"]
+        with mock.patch.object(stream_monitor.Cancellation, "add", register), \
+             mock.patch.object(delegate, "build_command", return_value=(cmd, None)), \
+             mock.patch.object(delegate, "wait", side_effect=interrupt):
+            code, data = self._batch([job, self._job()], "--max-concurrency", "1")
+        self.assertEqual(code, 130)
+        self.assertEqual(len(procs), 1)
+        self.assertIsNotNone(procs[0].poll())
+        self.assertEqual([job["status"] for job in data["jobs"]], ["cancelled", "skipped"])
+        status = json.loads(Path(data["artifacts"]["status_file"]).read_text(encoding="utf-8"))
+        self.assertEqual(status["state"], "cancelled")
+        self.assertEqual((data["failed"], data["skipped"]), (1, 1))
+        child_path = Path(data["jobs"][0]["artifacts"]["status_file"])
+        self.assertEqual(json.loads(child_path.read_text(encoding="utf-8"))["state"], "cancelled")
+
+    def test_cancel_spawn_race_and_approval_hook_tracking(self):
+        stop = mock.Mock()
+        token = stream_monitor.Cancellation(stop)
+        worker, hook, late = mock.Mock(), mock.Mock(), mock.Mock()
+        token.add(worker)
+
+        def communicate(**kwargs):
+            token.cancel()
+            return '{"outcome":"rejected"}', ""
+
+        hook.communicate.side_effect = communicate
+        hook.returncode = 0
+        hook.poll.return_value = 0
+        with mock.patch.object(subprocess, "Popen", return_value=hook):
+            dsh_sdk.run_approval_hook(Path("hook.py"), {}, cwd=self.work_dir,
+                                      cancellation=token, terminate_tree_fn=stop)
+        token.discard(worker)
+        token.add(late)
+        self.assertCountEqual([call.args[0] for call in stop.call_args_list], [worker, hook, late])
+        self.assertFalse(token.active)
+
+    def test_oversize_records_raw_capture_and_recovery(self):
+        oversized = b'{"type":"ignored","text":"' + b"x" * stream_monitor.MAX_PARSE_LINE_BYTES + b'"}\n'
+        valid = json.dumps({"type": "thread.started", "thread_id": self.SID}).encode()
+        raw = oversized + valid
+        beat = stream_monitor.Heartbeat("id", "codex", "run", self.work_dir,
+                                        {"status_file": str(self.tmp_path / "status.json")})
+        out = io.BytesIO()
+        pipe = mock.MagicMock(spec=["read", "__enter__", "__exit__"])
+        pipe.read.side_effect = io.BytesIO(raw).read
+        proc = mock.Mock(stdout=pipe, stderr=io.BytesIO(), returncode=0, pid=os.getpid())
+        proc.poll.return_value = 0
+        stream_monitor.pump(proc, out, io.BytesIO(), 1, mock.Mock(), beat)
+        self.assertEqual(out.getvalue(), raw)
+        self.assertEqual(beat.activity.fields["event_count"], 1)
+        fake = self._mock_streaming(stdout_text=raw.decode(), stderr_text="x" * len(raw) + "denied", exit_code=1)
+        plan = delegate.prepare_run(delegate.build_parser().parse_args(self._args()))
+        Path(plan.artifacts["scratch_dir"]).mkdir(parents=True)
+        with mock.patch.object(delegate, "_run_subprocess_streaming", side_effect=fake):
+            result = delegate.run_stream(plan, beat)
+        self.assertEqual(result["session_id"], self.SID)
+        self.assertEqual(beat.activity.fields["event_count"], 1)
+        self.assertLessEqual(len(result["stderr_text"]), stream_monitor.MAX_PARSE_LINE_BYTES)
+        self.assertTrue(result["stderr_text"].endswith("denied"))
+
+    def test_late_pipe_and_frozen_heartbeat(self):
+        release, closed = threading.Event(), threading.Event()
+
+        class BlockingPipe(io.BytesIO):
+            def close(self):
+                super().close()
+                closed.set()
+
+            def read1(self, size):
+                release.wait(5)
+                return self.read(size)
+
+        path = self.tmp_path / "status.json"
+        beat = stream_monitor.Heartbeat("id", "codex", "run", self.work_dir, {"status_file": str(path)})
+        proc = mock.Mock(stdout=BlockingPipe(b'{"type":"turn.started"}'), stderr=io.BytesIO(),
+                         returncode=0, pid=os.getpid())
+        proc.poll.return_value = 0
+        target = mock.Mock()
+        with mock.patch.object(stream_monitor, "READER_JOIN_SECONDS", 0.05):
+            stream_monitor.pump(proc, target, io.BytesIO(), 1, mock.Mock(), beat)
+        self.assertIn("capture_warning", beat.data)
+        beat.publish("completed")
+        release.set()
+        self.assertTrue(closed.wait(3))
+        target.write.assert_not_called()
+        beat.line('{"type":"thread.started","thread_id":"late"}')
+        beat.publish("running")
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["state"], "completed")
+        self.assertEqual(beat.activity.fields["event_count"], 0)
+
+    def test_quiet_progress_and_cwd_filter(self):
+        path = self.tmp_path / "status.json"
+        progress = io.StringIO()
+        with mock.patch.object(stream_monitor.time, "monotonic", return_value=100) as clock, \
+             contextlib.redirect_stderr(progress):
+            beat = stream_monitor.Heartbeat("id", "codex", "run", self.work_dir, {"status_file": str(path)}, True)
+            beat.publish("running")
+            for now in range(101, 130):
+                clock.return_value = now
+                beat.publish()
+            self.assertEqual(len(progress.getvalue().splitlines()), 2)
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["elapsed_sec"], 29)
+            clock.return_value = 130
+            beat.publish()
+            beat.line(json.dumps({"type": "thread.started", "thread_id": self.SID}))
+            beat.line('{"type":"turn.started"}')
+            clock.return_value = 131
+            beat.publish()
+            self.assertEqual(len(progress.getvalue().splitlines()), 5)
+        stream_monitor.Heartbeat("other", "claude", "run", self.tmp_path,
+                                 {"status_file": str(self.tmp_path / "other.json")})
+        cwd = str(self.work_dir / ".." / self.work_dir.name)
+        query = ["status", "--running-only", "--limit", "1", "--cwd", cwd.swapcase() if os.name == "nt" else cwd]
+        self.assertEqual(self._run_cli(query)[1]["runs"][0]["run_id"], "id")
+
+    def test_corrupt_status_and_registry(self):
+        path = stream_monitor.registry_path()
+        path.parent.mkdir(parents=True)
+        deep = "[" * 5000 + "]" * 5000
+        for raw in (deep, '{"run_id":true}', '{"run_id":"  "}'):
+            path.write_text(raw, encoding="utf-8")
+            self.assertEqual(self._run_cli(["status", "--status-file", str(path)])[0], 2)
+            self.assertEqual(stream_monitor.recent_runs(), [])
+        path.write_text(deep, encoding="utf-8")
+        stream_monitor.register(dict(run_id="ok", artifacts={}))
+        self.assertEqual(stream_monitor.recent_runs()[0]["run_id"], "ok")
 
 
 if __name__ == "__main__":

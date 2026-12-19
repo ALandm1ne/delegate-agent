@@ -56,16 +56,15 @@ python3 "$DELEGATE_PY" run \
   --output-schema /tmp/schema.json \
   --spec-file /tmp/agy-spec.md
 
-# Stateful rework using the returned session_id (conversation_id)
-python3 "$DELEGATE_PY" resume \
-  --backend antigravity \
-  --cwd /abs/path/to/repo \
-  --mode workspace-write \
-  --session-id "<CONVERSATION_ID>" \
-  --spec-file /tmp/agy-followup.md
+# Use artifacts.receipt to continue the exact conversation
+python3 "$DELEGATE_PY" resume --receipt /abs/receipt.json --spec-text "Verify the fix."
 ```
 
-(On Windows PowerShell, use `python` and backtick `` ` `` or a single line. When passing `--receipt` on `resume` without `--mode`, the runner inherits the prior run's permission mode—inheriting `unsafe-full-access` still requires `--confirm-unsafe`, and passing `--mode read-only` downgrades explicitly. Note: `agy --effort` supports `low`, `medium`, `high`, `xhigh`, `max`—not `ultra`.)
+A receipt supplies backend, cwd and conversation ID. Any explicit values must match. Reconfirm high tiers and inherited full access or downgrade permissions with `--mode read-only`. Without a receipt, pass `--backend antigravity --cwd /abs/project --session-id ID`.
+
+Use `status --running-only` or `status --run-dir DIR` to see process state. Antigravity delivers its result in one JSON envelope at exit. The runner timeout defaults to 1,800 seconds (`--timeout 0` disables the outer deadline). Keep specs short on Windows because the CLI takes the prompt in argv.
+
+For a review, use `run --mode read-only`. Antigravity supports batch run/resume jobs. Use separate working directories for parallel writes. Native `fork`, `--ephemeral`, `--worktree` and image attachments are unavailable.
 
 ## 5. Raw CLI Patterns (Fallback Without Runner)
 

@@ -27,7 +27,7 @@ Use this reference when delegating tasks to the local DeepSeek Harness CLI (`dsh
   - `workspace-write` confines enforced file writes to `--cwd` (plus `--add-dir` and platform temp areas); it is not read isolation or full network isolation. Keep parallel write tasks in separate worker directories or isolated Git worktrees.
 - **Full autonomous permissions (`danger-full-access`)**: `--unsafe-full-access --confirm-unsafe` maps to `DSH_PERMISSION_MODE=danger-full-access` (`sandbox: danger-full-access`, `approval: never`, plus automatic `"allowed-once"` fallback on any custom plugin `approval/request`).
   - **Selection & ceiling rule**: The main agent chooses between `read-only`, `workspace-write`, and full access (`--unsafe-full-access --confirm-unsafe`)—or asks the user when ambiguous. When choosing autonomously without asking, the permission level **must not exceed the main agent's own active permission ceiling** (or any narrower project `AGENTS.md` rule). When the main agent itself already runs with full host permissions, it may pass `--unsafe-full-access --confirm-unsafe` directly so `dsh` can execute hands-off while the main agent simply waits for the final result.
-  - **Long-running & multi-round tasks**: Pass `--timeout 0` to disable the runner's 600s wall-clock kill (recommended when `dsh` spawns subagents, runs full test suites, or calls long MCP tools), and optionally add `--dsh-goal` to drive DSH's native `/goal` multi-round self-checking loop until completion.
+  - **Long-running & multi-round tasks**: Pass `--timeout 0` to disable the runner's 1,800-second deadline (recommended when `dsh` spawns subagents, runs full test suites, or calls long MCP tools), and optionally add `--dsh-goal` to drive DSH's native `/goal` multi-round self-checking loop until completion.
 
 ### Programmatic Approval Policy (`approval/request`)
 
@@ -64,7 +64,7 @@ python3 "$DELEGATE_PY" run \
   --backend dsh \
   --cwd /abs/path/to/repo \
   --mode workspace-write \
-  --stream-stderr \
+  --stream-progress \
   --spec-file /tmp/dsh-spec.md
 
 # Hands-off full-access autonomous run (no runner timeout; main agent waits passively for completion)
@@ -94,15 +94,11 @@ python3 "$DELEGATE_PY" run \
   --approval-hook /abs/path/to/policy_hook.py \
   --spec-file /tmp/dsh-spec.md
 
-# Stateful multi-turn rework using returned session_id and receipt
-python3 "$DELEGATE_PY" resume \
-  --backend dsh \
-  --cwd /abs/path/to/repo \
-  --mode workspace-write \
-  --session-id "<SESSION_ID>" \
-  --receipt "<PRIOR_RECEIPT_JSON>" \
-  --spec-file /tmp/dsh-followup.md
+# Resume using the prior artifacts.receipt path
+python3 "$DELEGATE_PY" resume --receipt /abs/receipt.json --spec-text "Verify the fix."
 ```
+
+The receipt fills backend, cwd and session ID. Explicit values must match. Reconfirm inherited high tiers. Without a receipt, supply all three identifiers. DSH supports `run` and `resume` in a batch. Use disjoint working directories for parallel writes. Use `run --mode read-only` for review. Native `fork`, images, worktrees and ephemeral sessions are unavailable.
 
 (On Windows PowerShell, use `python -B` and backtick `` ` `` for line continuation.)
 
@@ -113,7 +109,8 @@ While keeping `stdout` strictly limited to the compact final JSON summary, every
 - `artifacts.events_ledger` (`dsh-events.jsonl`): Append-only JSONL ledger of all JSON-RPC frames, notifications, and approval decisions.
 - `artifacts.status_file` (`dsh-status.json`): Atomically updated live heartbeat snapshot (`phase`, `turn`, `active_tool`, `event_count`, `approvals`, `updated_at`).
 - `artifacts.runtime_patch` (`dsh-runtime-patch.yml`): Generated runtime overlay when `--add-dir` is passed (retained in the run's isolated scratch directory after execution for audit; automatically cleaned up on pre-flight validation, tier-gate, or spawn failure).
-- `--stream-stderr`: Optional flag to mirror concise 1-line progress transitions to `stderr`.
+- `--stream-progress` (alias `--stream-stderr`) mirrors short progress lines to stderr.
+- `status --running-only --cwd /abs/project` and `status --run-id ID` include DSH alongside other workers. Batch jobs keep the SDK ledger and use `status.json` inside their job directory. Both the SDK and approval hooks receive the delegation depth, caller run ID and backend environment variables.
 
 ## 5. Raw CLI Fallback (`dsh --profile headless`, Without Python Runner)
 
@@ -154,5 +151,5 @@ Get-Content -Raw -Encoding UTF8 "<scratch_dir>/dsh-prompt.md" |
   & $dsh --profile headless --permission-mode workspace-write --approval-policy ask --json - > "<scratch_dir>/dsh-events.jsonl"
 ```
 
-- Under `dsh --profile headless --approval-policy ask`, unattended approval prompts fail closed automatically; use `scripts/delegate.py --backend dsh` (`--profile sdk`) whenever you need structured approval auditing, allowlists, hooks, or live heartbeat status.
+- Unattended approval prompts fail closed under `dsh --profile headless --approval-policy ask`. Use `scripts/delegate.py run --backend dsh` (`--profile sdk`) for structured approval auditing, allowlists, hooks, or live status.
 - If `working_dir` changes, start a fresh session rather than resuming across workspaces.

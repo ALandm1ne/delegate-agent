@@ -5,7 +5,7 @@ description: >-
   Claude Code CLI, Antigravity CLI / agy, or DeepSeek Harness / dsh, plus optional
   local custom backends): clarify requirements and write a scoped execution spec in
   the main agent, enforce workspace/sandbox and cost-tier boundaries, dispatch
-  headlessly with stateful session continuation, independently verify diffs/tests,
+  single jobs or parallel batches, monitor and resume sessions, verify diffs/tests,
   handle targeted rework, and deliver results in clear human language. Discussion
   or configuration alone never authorizes a model call.
 ---
@@ -14,7 +14,7 @@ description: >-
 
 Use this skill when the user asks to delegate coding, review, refactoring, or bounded artifact work to an external coding agent CLI—or when an explicit project `AGENTS.md` rule authorizes standing delegation.
 
-The core contract is **Main Agent Plans, Verifies, and Communicates; Worker Executes Within Scope**:
+Keep planning and verification with the main agent.
 1. **Main agent** handles human conversation, requirement alignment, task decomposition, independent verification, and readable final delivery.
 2. **Delegated worker** executes a self-contained specification inside an explicit workspace and permission boundary.
 
@@ -32,7 +32,7 @@ The core contract is **Main Agent Plans, Verifies, and Communicates; Worker Exec
 ## 2. Optional Local Overrides & Custom Backends
 
 If `~/.config/delegate-agent/local.md` exists on the machine, read it before dispatching (keep it read-only). It may declare:
-- Local proxy/gateway prerequisites or model aliases (resolve aliases in the main agent and pass concrete flags explicitly—the runner script stays stateless).
+- Local proxy/gateway prerequisites or model aliases (resolve aliases in the main agent and pass concrete flags explicitly—the runner does not read local.md).
 - Custom local backends documented under `~/.config/delegate-agent/backends/<name>.md`.
 
 **Trust boundary**:
@@ -66,36 +66,61 @@ Load **only** the reference file for the target backend before constructing the 
 | **DeepSeek Harness** (`dsh --profile sdk`) | Bidirectional JSON-RPC tasks, programmatic approval allowlist/hooks, live ledger/heartbeat, bounded text/code work | [references/dsh.md](./references/dsh.md) |
 | **Custom local backend** | User-registered private/niche CLIs (when declared in `~/.config/delegate-agent/local.md`) | `~/.config/delegate-agent/backends/<name>.md` |
 
-### Preferred dispatch: Zero-dependency runner (`scripts/delegate.py`)
+### Dispatch with the Python 3.10+ standard library runner
 
-When Python 3.10+ is available, prefer `scripts/delegate.py` (resolved relative to this `SKILL.md` directory, e.g. `$HOME/.agents/skills/delegate-agent/scripts/delegate.py`—not the target project's `scripts/`) over hand-assembling shell pipelines. It passes UTF-8 specs via stdin/direct argv without shell interpolation of the spec body, enforces deterministic workspace/capability/explicit-tier checks, streams raw logs into an isolated per-run scratch directory, fails closed on malformed structured output, surfaces heuristic `stderr` soft-denial warnings, and prints a compact JSON summary:
+Resolve `scripts/delegate.py` relative to this skill. Use `python` on Windows and `python3` on POSIX. Run `doctor` for a local CLI probe. Add `--dry-run` for a sanitized plan with no worker launch or scratch files.
 
 ```bash
-DELEGATE_PY="$HOME/.agents/skills/delegate-agent/scripts/delegate.py"
-
-# Check installed built-in CLIs (read-only, no model call)
-python3 "$DELEGATE_PY" doctor
-
-# Dispatch a scoped run (default --mode is read-only; --cwd must be an explicit absolute path)
-python3 "$DELEGATE_PY" run \
-  --backend codex \
-  --cwd /abs/path/to/repo \
-  --mode workspace-write \
-  --spec-file /tmp/spec.md
-
-# Resume the exact session for bounded rework
-python3 "$DELEGATE_PY" resume \
-  --backend codex \
-  --cwd /abs/path/to/repo \
-  --session-id "<SESSION_UUID>" \
-  --spec-file /tmp/followup.md
+runner="$HOME/.agents/skills/delegate-agent/scripts/delegate.py"
+python3 "$runner" doctor
+python3 "$runner" run --backend codex --cwd /abs/project --mode workspace-write \
+  --spec-file /tmp/task.md --stream-progress
+python3 "$runner" review --cwd /abs/project --uncommitted
+python3 "$runner" status --running-only --cwd /abs/project
+python3 "$runner" resume --receipt /abs/receipt.json --spec-text "Cover the missed timeout case."
 ```
 
-- On Windows PowerShell, use `python` in place of `python3` and backtick `` ` `` (or a single line) instead of `\`. Add `--dry-run` to inspect the exact command with zero filesystem side effects.
-- **Permission semantics differ across backends**: `codex` applies OS-level sandboxing (`os_sandbox`), `dsh` combines workspace sandboxing (`workspace_sandbox`, or `unverified_custom_patch` when user `--dsh-patch` overlays are supplied) with programmatic JSON-RPC `approval/request` gating (fail-closed by default under confined modes with a hard ceiling blocking wildcard `*` and privilege-expanding tools even through `--approval-hook`, auto-approved under `danger-full-access`, plus real-time `dsh-events.jsonl` and `dsh-status.json` heartbeat), `antigravity --sandbox` is best-effort depending on host support (`best_effort_sandbox`), and `claude` uses permission modes (`plan`/`acceptEdits`) plus `--tools` / `--disallowed-tools` rather than an OS sandbox (`permission_mode_only`). Inspect `backend_permission_mode` and `sandbox_enforcement` in the JSON summary rather than treating `--mode` as identical across backends.
-- Passing explicit high-cost tiers (`xhigh` / `max` / `ultra`) requires `--confirm-high-tier` (after explicit user confirmation); passing `--unsafe-full-access` requires `--confirm-unsafe` (either explicitly authorized by the user, or autonomously chosen by the main agent when full permissions are appropriate and do not exceed the main agent's own active permission ceiling).
-- **Hands-off "fire-and-wait" execution & receipt inheritance**: For long-running or open-ended autonomous tasks (e.g., `dsh` with `--unsafe-full-access --confirm-unsafe --timeout 0` and optional `--dsh-goal`), launch the runner via your host's background command with reactive completion notification—**never** poll in a sleep loop—so the main agent simply waits passively for the final compact JSON summary. Each real run writes a lightweight session receipt (`artifacts.receipt`); pass `--receipt <path>` on `resume` so the runner machine-verifies the original `cwd`, exact `session_id`, cost tier, and permission mode. When `--receipt` is supplied and `--mode` is omitted on `dsh`, `claude`, or `antigravity`, `resume` inherits the prior run's permission mode (inheriting `unsafe-full-access` still requires `--confirm-unsafe`; pass an explicit `--mode read-only` to downgrade).
-- If Python is unavailable or you need backend-specific advanced streaming, follow the raw CLI patterns in the selected reference file. Always pass multi-line specs via UTF-8 file + stdin or direct `argv` (never inline Markdown/quotes/`$` inside shell strings), and background long-running tasks with a notification timeout instead of polling.
+Choose one input per turn. Use `--spec-text` for short, non-sensitive instructions or `--spec-file` for UTF-8 files (`-` reads stdin). Prefer files for multiline text, shell metacharacters and private details. Antigravity sends the prompt in the worker's process arguments.
+
+- `run` defaults to `read-only`. Codex uses an OS sandbox, Claude enforces tool permissions, Antigravity's sandbox depends on host support, and DSH combines workspace policy with audited approvals. Check `sandbox_enforcement` in the plan.
+- Codex uses `exec -c approval_policy="never"` by default. Reserve `--codex-approve-for-me` for authorized `workspace-write` runs. Read `soft_denied_warnings` even on exit 0.
+- Codex `review` explicitly sets `-s read-only` unless full access is authorized. Choose a diff target (`--uncommitted`, `--base`, or `--commit`) or a custom spec. Use `run --mode read-only` for both or for other backends.
+- `resume` continues a session. `fork` branches a Codex or Claude session. Prefer `--receipt` from `artifacts.receipt`. It supplies the backend, cwd and session ID. Explicit values must match. Without it, supply all three.
+- On Codex `resume` and `fork`, `receipt_verified` confirms local receipt provenance only. The runner enforces the launch directory and confined sandbox with `-C` and `-s` before the subcommand. Choose `--mode`, inherit a safe receipt mode or default to read-only.
+- Reconfirm high tiers and inherited full access. Use `--mode read-only` for a downgrade. Omit `--add-dir` on Codex continuations. Codex worktrees require a persistent run or fork.
+- Use `--ephemeral` on Codex or Claude only when no follow-up is needed. Local logs and receipts remain on disk.
+
+### Independent parallel work
+
+Use `batch` for independent, individually authorized jobs. Keep dependent steps sequential. Write a JSON array or a `jobs` object with CLI option names in snake_case.
+
+```json
+{
+  "max_concurrency": 2,
+  "jobs": [
+    {"id": "diff", "action": "review", "cwd": "/abs/project", "base": "main"},
+    {"id": "audit", "backend": "claude", "cwd": "/abs/project", "spec_text": "Check test coverage."}
+  ]
+}
+```
+
+```bash
+python3 "$runner" batch --manifest /tmp/jobs.json --dry-run
+python3 "$runner" batch --manifest /tmp/jobs.json --fail-fast --stream-progress
+```
+
+All jobs pass preflight before launch. Use disjoint write roots or isolated worktrees. Shared `--add-dir` roots and duplicate named worktrees can still collide. Unsafe reviews and writable resumes count as writers. Use `--allow-shared-write-cwd` only for safe overlap.
+
+Authorize privileged jobs on the batch CLI. Use `--confirm-unsafe` for full access, `--confirm-high-tier` for high tiers and `--allow-manifest-overrides` for vetted binaries, hooks or patches. Manifest confirmations grant no authority. `--fail-fast` skips queued jobs. Ctrl+C cancels active workers.
+
+The runner blocks nested dispatch by default. Use `--allow-nested` only for explicitly authorized multi-hop work. Batch siblings share one depth level.
+
+### Monitor and recover
+
+- Allow 1,800 seconds per worker by default. Use `--timeout 0` for an authorized unlimited wait. Prefer background completion notifications for long jobs.
+- Keep stdout for the JSON summary. `--stream-progress` reports changes and quiet keepalives on stderr. Use `status --cwd DIR`, `--run-id ID`, `--run-dir DIR` or `--status-file FILE` to inspect progress.
+- On a timeout, cancellation or upstream failure, check `activity_summary`, `final_message_preview` and the actual working tree. Workers can edit files before failing. A recovered message can be partial.
+- Check `resumable` and `artifacts.receipt` before proposing recovery. A session ID alone cannot guarantee that the backend still retains the session.
 
 ## 5. Verify, Rework, & Deliver
 

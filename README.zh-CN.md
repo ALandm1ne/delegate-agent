@@ -4,8 +4,8 @@
 
 一个**单入口、强护栏、低 Token 消耗**的轻量跨客户端 **Agent Skill**，附带可选的**零依赖 Python 执行器**，用于在本机多个编码 Agent CLI 之间进行双向、经用户授权的任务委派：
 
-- **Codex CLI**（`codex exec` / `codex exec resume`）
-- **Claude Code CLI**（`claude -p` / `claude -p --resume`）
+- **Codex CLI**（`run`、`resume`、`fork`、`review`）
+- **Claude Code CLI**（`run`、`resume`、`fork`）
 - **Antigravity CLI**（`agy -p` / `agy -p --conversation`）
 - **DeepSeek Harness**（`dsh --profile sdk` 双向 stdio JSON-RPC 2.0，支持程序化审批白名单/钩子与实时运行台账/heartbeat）
 - **自定义本地后端**：通过 `~/.config/delegate-agent/` 挂载私有或小众 CLI，不污染开源仓库
@@ -42,12 +42,13 @@ delegate-agent/
 │   └── _template.md               # 自定义本地后端 / 社区贡献模板
 ├── scripts/
 │   ├── delegate.py                # 可选零依赖 Python 3.10+ 执行器
+│   ├── stream_monitor.py          # 实时状态、NDJSON 日志与最近运行记录
 │   └── dsh_sdk.py                 # 零依赖 DSH stdio JSON-RPC 客户端、审批策略/钩子与台账模块
 ├── examples/
 │   ├── local.example.md           # ~/.config/delegate-agent/local.md 示例模板
 │   └── agents-standing-rule.md    # 项目 AGENTS.md 长期授权规则示例
 └── tests/
-    └── test_delegate.py           # 离线单元测试（纯 mock，无付费调用）
+    └── test_delegate.py           # 离线单元测试（mock 与本地子进程，无付费调用）
 ```
 
 ## 安装方式
@@ -100,13 +101,8 @@ python3 "$DELEGATE_PY" run \
   --mode workspace-write \
   --spec-file /tmp/spec.md
 
-# 4. 按返回的 session_id 续接会话做局部返工
-python3 "$DELEGATE_PY" resume \
-  --backend claude \
-  --cwd /abs/path/to/repo \
-  --mode workspace-write \
-  --session-id "<SESSION_ID>" \
-  --spec-file /tmp/followup.md
+# 4. 使用摘要中 artifacts.receipt 给出的路径续接会话
+python3 "$DELEGATE_PY" resume --receipt /abs/receipt.json --spec-text "验证修复是否生效。"
 ```
 
 ### Windows（PowerShell）
@@ -126,9 +122,53 @@ python -B $DelegatePy run `
 
 > **提示**：PowerShell 使用反引号 `` ` ``（而非 `\`）进行多行续行。通过 `--spec-file` 传入 UTF-8 文件可避免 Windows PowerShell 5.1 与 PowerShell 7 之间的管道编码差异。
 
+### 查看进度与恢复会话
+
+```bash
+python3 "$DELEGATE_PY" run --backend codex --cwd /abs/project --spec-text "检查测试覆盖情况。" --stream-progress
+python3 "$DELEGATE_PY" status --running-only --cwd /abs/project
+python3 "$DELEGATE_PY" status --run-id RUN_ID
+python3 "$DELEGATE_PY" fork --receipt /abs/receipt.json --spec-file /tmp/alternative.md
+python3 "$DELEGATE_PY" review --cwd /abs/project --uncommitted
+```
+
+任务说明可用 `--spec-text`、`--spec-file FILE` 或 `--spec-file -`（标准输入），三选一。多行文本和敏感内容建议使用 UTF-8 文件。每个任务默认超时 1,800 秒，最长可设为 365 天，`--timeout 0` 表示不限时。使用 `--stream-progress` 时，Codex 和 Claude 会在状态变化时写入 stderr，安静期间每 30 秒报告一次。stdout 仅输出 JSON。
+
+- `status` 默认列出最近 10 条记录。可用 `--limit N` 调整条数，或通过 `--run-dir DIR`、`--status-file FILE`、`--run-id ID` 查看单次详情。执行器在 `DELEGATE_AGENT_STATE_DIR` 或系统临时目录下的 `delegate-agent-runs.json` 保留最近 30 条记录。登记失败不影响任务执行。共享机器上建议使用私有目录，妥善保管可能包含命令和输出的日志与快照。
+- 超时、取消或上游报错后，先核对 `activity_summary` 和实际工作区。恢复出的最后一条消息可能不完整。`resumable` 表示捕获了非临时会话 ID，能否继续还取决于后端是否保留会话。
+- 四个后端均支持 `resume`。Codex 和 Claude 还可通过 `fork` 创建分支会话。`--receipt` 自动补全后端、工作目录和会话 ID，显式传参必须匹配。没有回执时三项均须指定。高消耗档位与继承的完全权限需重新确认。Codex 和 Claude 的 `--ephemeral` 会保留本地运行记录，会话无法续接。
+- [Codex](references/codex.md) 默认使用 `-c approval_policy="never"`。仅限新建 `workspace-write` 任务使用 `--codex-approve-for-me`。原生 `review` 显式设置只读沙箱，除非已授权完全访问。请选择一个目标（`--uncommitted`、`--base` 或可带 `--title` 的 `--commit`）或自定义说明。若两者都需要，请用 `run --mode read-only`。`run`、`resume`、`fork` 可重复传 `-i FILE` 附图。
+- [Claude](references/claude.md) 使用 JSONL 流式输出，支持 `--output-schema`、`--max-budget-usd`、`--fallback-model` 和 `--claude-restricted`。[DSH](references/dsh.md) 保留 SDK 审批台账。[Antigravity](references/antigravity.md) 在结束时返回 JSON 结果。
+
+### 并行执行独立任务
+
+将 JSON 数组或以下对象保存为 `jobs.json`，并替换示例中的绝对路径。
+
+```json
+{
+  "max_concurrency": 2,
+  "jobs": [
+    {"id": "diff", "action": "review", "cwd": "/abs/project", "base": "main"},
+    {"id": "tests", "backend": "claude", "cwd": "/abs/project", "spec_text": "找出缺少测试的分支。"}
+  ]
+}
+```
+
+```bash
+python3 "$DELEGATE_PY" batch --manifest jobs.json --dry-run
+python3 "$DELEGATE_PY" batch --manifest jobs.json --fail-fast --stream-progress
+```
+
+- `--manifest -` 从标准输入读取清单。`--max-concurrency N` 覆盖清单设置，默认并发数为 3。字段使用命令行选项对应的 snake_case 名称，重复参数用数组，开关用布尔值，`"worktree": true` 表示不指定名称。默认动作是 `run`，未命名的任务依次使用 `job-1`、`job-2` 等 ID。
+- 全部任务通过预检后才启动。未知字段、写入目录相同或互为上下级、同一仓库工作目录内的同名工作树都会拦截整批任务。独立工作树仍可能共用 `--add-dir`。完全权限的审查任务和可写的续接任务都参与冲突检查。确认能安全并发写入后才使用 `--allow-shared-write-cwd`。
+- 清单中的确认字段无法授权。完全权限须在命令行加 `batch --confirm-unsafe`，高消耗档位须加 `batch --confirm-high-tier`。继承的权限、备用模型和 DSH 自动发现的模型也要检查。核实 `binary`、`approval_hook` 和 `dsh_patch` 后才可用 `--allow-manifest-overrides` 放行。
+- `--fail-fast` 在失败后跳过排队任务，已启动任务继续执行。Ctrl+C 取消运行中的任务并返回 130。全部成功返回 0，任务失败返回 1，预检拦截返回 2。
+- `batch-status.json` 记录整体进度，`jobs` 按清单顺序排列。每个子目录使用 `status.json`、`receipt.json` 和 `final.md`。单独运行时使用 `<backend>-status.json`、`<backend>-receipt.json` 和 `<backend>-final.md`。
+- 子进程接收 `DELEGATE_AGENT_DEPTH`、`DELEGATE_AGENT_CALLER_RUN_ID` 和 `DELEGATE_AGENT_BACKEND`。默认只允许一层委派。明确授权多跳后才调整 `DELEGATE_AGENT_MAX_DEPTH` 或使用 `--allow-nested`。同批任务属于同一层。
+
 ### 精简 JSON 摘要输出
 
-每次 `run` / `resume` 会将完整原始日志流式写入按次隔离的 scratch 子目录，并仅向 `stdout` 打印一份结构稳定的精简 JSON 摘要：
+每个任务会将完整原始日志流式写入按次隔离的 scratch 子目录，并仅向 `stdout` 打印一份结构稳定的精简 JSON 摘要：
 
 ```json
 {
@@ -141,6 +181,8 @@ python -B $DelegatePy run `
   "exit_code": 0,
   "process_tree_terminated": null,
   "session_id": "conv-1234",
+  "resumable": true,
+  "activity_summary": {"event_count": 1, "command_count": 0, "files_changed": [], "files_changed_count": 0},
   "cwd": "/abs/path/to/repo",
   "resolved_binary": "/usr/local/bin/agy",
   "mode": "workspace-write",
@@ -162,6 +204,7 @@ python -B $DelegatePy run `
     "final_message": "/tmp/delegate-antigravity-.../antigravity-final.md",
     "raw_stdout": "/tmp/delegate-antigravity-.../antigravity-stdout.json",
     "raw_stderr": "/tmp/delegate-antigravity-.../antigravity-stderr.log",
+    "status_file": "/tmp/delegate-antigravity-.../antigravity-status.json",
     "receipt": "/tmp/delegate-antigravity-.../antigravity-receipt.json"
   }
 }
@@ -176,8 +219,8 @@ python -B $DelegatePy run `
 - **Fail-Closed 解析与产物隔离**：`--dry-run` 与 `cli_not_found` 不创建任何目录或文件；真实运行按 `run_id` 创建独立子目录，防止复读旧产物；JSON 输出损坏或缺失关键字段时 fail-closed 返回 `invalid_backend_output`。
 - **已知限制**：
   - 各 CLI 的隔离强度不同：Codex 提供操作系统级沙箱（`os_sandbox`），DeepSeek Harness 结合工作区沙箱与审批门禁（`workspace_sandbox`），Antigravity `--sandbox` 取决于宿主支持（`best_effort_sandbox`），Claude Code 依靠权限模式（`permission_mode_only`）与 `--tools` / `--disallowed-tools` 限制工具面。
-  - `codex resume` 继承原会话沙箱与模型：续接时传入上次返回的 `--receipt <artifacts.receipt>` 即可机器核验原 `cwd`、`session_id`、高成本档位与沙箱状态（未传 `--receipt` 时摘要诚实标为 `inherited_unverified`）。
-  - Windows 下通过 npm 安装的 CLI（如 `claude.cmd`）属于 `.cmd` shim：执行器通过 `stdin` 传递 spec 正文并拦截 CLI 参数中的 shell 元字符；对需要通过 `argv` 传参的 Antigravity，执行器拒绝 `.cmd` shim 以及超过 24,000 字符的超长 spec。
+  - Codex 续接或创建分支时，`receipt_verified` 只表示本地回执匹配。`-C` 和 `-s` 指定启动目录和受限沙箱。可显式指定 `--mode` 或沿用回执中的受限模式，默认只读。
+  - Windows 自动发现 Claude 的 npm 启动脚本时优先使用旁边安装的原生可执行文件。显式指定的 `--binary` 保持原样。批处理脚本仍会拦截参数中的 shell 元字符。Antigravity 必须使用原生可执行文件，任务说明最多 24,000 字符。
   - `soft_denied_warnings` 属于 `stderr` 启发式提取，不能替代主 Agent 的独立 `git diff` 与测试验收。
 
 ## 本机私有偏好与自定义后端
@@ -187,12 +230,12 @@ python -B $DelegatePy run `
 - `~/.config/delegate-agent/local.md`：记录本机代理前提、个人模型别名和自定义后端入口（参考 [examples/local.example.md](./examples/local.example.md)）。
 - `~/.config/delegate-agent/backends/<name>.md`：为自定义或小众 CLI 编写参考手册（参考 [references/_template.md](./references/_template.md)）。
 
-**信任边界**：自定义后端属于面向主 Agent 的**文档级扩展**，而非执行器插件（`scripts/delegate.py` 直接执行内置的 `codex`、`claude`、`antigravity`、`dsh` 四个后端）。执行器保持无状态且不读取 `local.md`；本地别名不能绕过用户授权确认门禁。
+**信任边界**：自定义后端属于面向主 Agent 的**文档级扩展**，而非执行器插件（`scripts/delegate.py` 直接执行内置的 `codex`、`claude`、`antigravity`、`dsh` 四个后端）。执行器不读取 `local.md`；本地别名不能绕过用户授权确认门禁。
 
 ## 兼容性与已验证版本
 
 - **执行器**：Python 3.10+（纯标准库，CI 覆盖 Ubuntu 与 Windows）。
-- **Codex CLI**：已核对 `0.170.0`（`codex exec --json -o`、`codex exec resume`）。
+- **Codex CLI**：按 `0.177.4` 的原生 fork 与 review 参数设计，具体支持情况请查看已安装版本的帮助。
 - **Claude Code CLI**：`--permission-prompts none` 要求 `v2.1.259+`（已核对 `2.1.332`）。
 - **Antigravity CLI**：已核对 `1.5.x`（`agy -p --output-format json --sandbox`）。
 - **DeepSeek Harness CLI（`dsh`）**：已核对 `0.2.2-rc.5`（`dsh --profile sdk` 双向 JSON-RPC 2.0 stdio）。
@@ -200,10 +243,10 @@ python -B $DelegatePy run `
 ## 运行单元测试
 
 ```bash
-python3 -m unittest discover -s tests -v
+python3 -B -m unittest discover -s tests -v
 ```
 
-全部测试离线运行（纯 mock），不发起网络或模型调用。
+全部测试离线运行（mock 与本地子进程），不发起网络或模型调用。
 
 ## 开源协议
 

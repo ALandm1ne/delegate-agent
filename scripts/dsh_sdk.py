@@ -10,6 +10,7 @@ runtime `--patch` generation for `--add-dir` sandbox roots.
 from __future__ import annotations
 
 from collections import deque
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import json
@@ -204,6 +205,7 @@ def discover_default_model_config_detailed(
     cwd: Path,
     patches: list[Path] | None = None,
     timeout: int = 15,
+    env: dict[str, str] | None = None,
 ) -> tuple[str, str, bool]:
     """Read-only probe of default (provider, model, used_fallback) via `--dump-config`."""
     cmd = [executable, "--profile", "sdk"]
@@ -214,6 +216,7 @@ def discover_default_model_config_detailed(
         proc = subprocess.run(
             cmd,
             cwd=str(cwd),
+            env=env,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -294,12 +297,37 @@ def parse_tool_allowlist(raw: str | None) -> frozenset[str]:
     return frozenset(part.strip() for part in raw.split(",") if part.strip())
 
 
+@contextmanager
+def _managed_child(cmd, kwargs, cancellation, terminate):
+    proc = subprocess.Popen(cmd, **kwargs)
+    try:
+        if cancellation:
+            cancellation.add(proc)
+        yield proc
+    finally:
+        if cancellation:
+            cancellation.discard(proc)
+        if proc.poll() is None:
+            if terminate:
+                terminate(proc)
+            else:
+                with suppress(OSError, subprocess.TimeoutExpired):
+                    proc.kill()
+                    proc.wait(timeout=3)
+        if kwargs.get("text"):
+            for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                with suppress(OSError):
+                    pipe.close()
+
+
 def run_approval_hook(
     hook_path: Path,
     payload: dict[str, Any],
     *,
     cwd: Path,
     timeout: float = 15.0,
+    env: dict[str, str] | None = None,
+    cancellation=None,
     terminate_tree_fn: Callable[[subprocess.Popen[Any]], bool] | None = None,
 ) -> tuple[str, str, str | None]:
     """Invoke external approval hook safely (no shell=True); fail closed on any error."""
@@ -313,6 +341,7 @@ def run_approval_hook(
 
     popen_kwargs: dict[str, Any] = {
         "cwd": str(cwd),
+        "env": env,
         "stdin": subprocess.PIPE,
         "stdout": subprocess.PIPE,
         "stderr": subprocess.PIPE,
@@ -326,29 +355,15 @@ def run_approval_hook(
         popen_kwargs["start_new_session"] = True
 
     try:
-        proc = subprocess.Popen(cmd, **popen_kwargs)
-    except OSError as exc:
-        return "rejected", "hook_error", f"Failed to execute approval hook: {exc}"
-
-    try:
-        stdout_text, stderr_text = proc.communicate(
-            input=json.dumps(payload, ensure_ascii=False),
-            timeout=timeout,
-        )
+        with _managed_child(cmd, popen_kwargs, cancellation, terminate_tree_fn) as proc:
+            stdout_text, stderr_text = proc.communicate(
+                input=json.dumps(payload, ensure_ascii=False),
+                timeout=timeout,
+            )
     except subprocess.TimeoutExpired:
-        if terminate_tree_fn is not None:
-            terminate_tree_fn(proc)
-        else:
-            try:
-                proc.kill()
-                proc.wait(timeout=3)
-            except (OSError, subprocess.TimeoutExpired):
-                pass
         return "rejected", "hook_timeout", f"Approval hook timed out after {timeout:.1f}s"
     except OSError as exc:
-        if terminate_tree_fn is not None:
-            terminate_tree_fn(proc)
-        return "rejected", "hook_error", f"Failed while communicating with approval hook: {exc}"
+        return "rejected", "hook_error", f"Failed to execute approval hook: {exc}"
 
     if proc.returncode != 0:
         err_detail = (stderr_text or stdout_text or "").strip()[:300]
@@ -394,6 +409,8 @@ def evaluate_approval_request(
     approval_hook_timeout: int,
     allowed_session_ids: frozenset[str] | None = None,
     remaining_deadline: float | None = None,
+    env: dict[str, str] | None = None,
+    cancellation=None,
     terminate_tree_fn: Callable[[subprocess.Popen[Any]], bool] | None = None,
 ) -> dict[str, Any]:
     """Evaluate a server->client `approval/request` deterministically and fail-closed."""
@@ -478,7 +495,7 @@ def evaluate_approval_request(
             approval_hook,
             hook_payload,
             cwd=cwd,
-            timeout=eff_timeout,
+            timeout=eff_timeout, env=env, cancellation=cancellation,
             terminate_tree_fn=terminate_tree_fn,
         )
         if is_confined and outcome == "allowed-once" and tool_name.lower() in CONFINED_DISALLOWED_APPROVAL_TOOLS:
@@ -854,8 +871,8 @@ class DshStreamState:
         return None
 
 
-def _build_dsh_env(backend_permission_mode: str) -> dict[str, str]:
-    env = dict(os.environ)
+def _build_dsh_env(backend_permission_mode: str, base: dict[str, str] | None = None) -> dict[str, str]:
+    env = dict(os.environ if base is None else base)
     env["DSH_PERMISSION_MODE"] = backend_permission_mode
     return env
 
@@ -930,6 +947,9 @@ def run_dsh_sdk_session(
     timeout: int,
     stream_stderr: bool,
     dsh_goal: bool = False,
+    on_start: Callable[[int, str], None] | None = None,
+    env: dict[str, str] | None = None,
+    cancellation=None,
     terminate_tree_fn: Callable[[subprocess.Popen[Any]], bool],
 ) -> dict[str, Any]:
     """Execute one `run` or `resume` turn against `dsh --profile sdk` over stdio JSON-RPC."""
@@ -954,7 +974,10 @@ def run_dsh_sdk_session(
 
     def write_heartbeat(*, critical: bool = False) -> None:
         try:
-            _atomic_write_json(status_path, state.to_heartbeat())
+            heartbeat = state.to_heartbeat()
+            heartbeat["pid"] = worker_pid
+            heartbeat["state"] = state.phase if state.phase in ("completed", "timeout", "cancelled", "error") else "running"
+            _atomic_write_json(status_path, heartbeat)
         except OSError as exc:
             if critical:
                 state.add_warning(f"Failed to update DSH heartbeat status file: {exc}")
@@ -968,10 +991,11 @@ def run_dsh_sdk_session(
         ledger_f.write(json.dumps(record, ensure_ascii=False) + "\n")
         ledger_f.flush()
 
+    worker_pid = os.getpid()
     write_heartbeat()
     popen_kwargs: dict[str, Any] = {
         "cwd": str(cwd),
-        "env": _build_dsh_env(backend_permission_mode),
+        "env": _build_dsh_env(backend_permission_mode, env),
         "stdin": subprocess.PIPE,
         "stdout": subprocess.PIPE,
         "stderr": subprocess.PIPE,
@@ -1001,8 +1025,14 @@ def run_dsh_sdk_session(
         raw_stdout_path.open("w", encoding="utf-8", errors="replace") as raw_out_f,
         raw_stderr_path.open("w", encoding="utf-8", errors="replace") as raw_err_f,
         events_ledger_path.open("w", encoding="utf-8", errors="replace") as ledger_f,
+        ExitStack() as startup,
+        _managed_child(cmd, popen_kwargs, cancellation, terminate_tree_fn) as proc,
     ):
-        proc = subprocess.Popen(cmd, **popen_kwargs)
+        for pipe in (proc.stdin, proc.stdout, proc.stderr):
+            startup.callback(pipe.close)
+        worker_pid = proc.pid
+        if on_start:
+            on_start(worker_pid, state.session_id)
         assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
 
         def _put_incoming(item: tuple[str, Any]) -> None:
@@ -1051,11 +1081,11 @@ def run_dsh_sdk_session(
 
         def _stderr_worker() -> None:
             try:
-                for raw_bytes in iter(proc.stderr.readline, b""):
+                for raw_bytes in iter(lambda: proc.stderr.readline(65536), b""):
                     line = raw_bytes.decode("utf-8", errors="replace")
                     raw_err_f.write(line)
                     raw_err_f.flush()
-                    stderr_lines.append(line.rstrip("\r\n"))
+                    stderr_lines.append(line.rstrip("\r\n")[-1024:])
             except (OSError, ValueError):
                 pass
 
@@ -1079,6 +1109,11 @@ def run_dsh_sdk_session(
         t_out.start()
         t_err.start()
         t_in.start()
+        startup.pop_all()  # SDK reader threads now own their pipes.
+
+        def check_cancel():
+            if cancellation and cancellation.event.is_set():
+                raise KeyboardInterrupt
 
         def send_frame(frame: dict[str, Any], *, write_deadline: float | None = None) -> None:
             append_ledger(ledger_f, "client->server", frame)
@@ -1088,6 +1123,7 @@ def run_dsh_sdk_session(
             write_queue.put((encoded, done_ev, err_box))
             eff_deadline = write_deadline if write_deadline is not None else deadline
             while not done_ev.is_set():
+                check_cancel()
                 if eff_deadline is not None:
                     rem = eff_deadline - time.monotonic()
                     if rem <= 0:
@@ -1115,7 +1151,7 @@ def run_dsh_sdk_session(
                     approval_hook=approval_hook,
                     approval_hook_timeout=approval_hook_timeout,
                     allowed_session_ids=frozenset(state.managed_session_ids),
-                    remaining_deadline=deadline,
+                    remaining_deadline=deadline, env=env, cancellation=cancellation,
                     terminate_tree_fn=terminate_tree_fn,
                 )
                 state.record_approval(decision)
@@ -1155,6 +1191,7 @@ def run_dsh_sdk_session(
             })
 
         def _pump_next_frame(wait_deadline: float | None, context_label: str) -> tuple[str, Any]:
+            check_cancel()
             if wait_deadline is not None:
                 remaining = wait_deadline - time.monotonic()
                 if remaining <= 0:
@@ -1449,9 +1486,13 @@ def run_dsh_sdk_session(
         finally:
             stop_readers.set()
             write_queue.put(None)
+            if cancellation and cancellation.event.is_set():
+                cancelled = True
+                state.phase = "cancelled"
+                error_text = "Cancelled by batch interrupt."
             force_kill_first = timed_out or cancelled or protocol_error or structured_error
             if force_kill_first:
-                tree_terminated = terminate_tree_fn(proc)
+                tree_terminated = proc.poll() is not None if cancelled and cancellation else terminate_tree_fn(proc)
             else:
                 t_in.join(timeout=1.0)
                 if not t_in.is_alive():
@@ -1520,6 +1561,7 @@ def run_dsh_sdk_session(
         effective_exit_code = 0
 
     return {
+        "heartbeat": state.to_heartbeat(),
         "exit_code": effective_exit_code,
         "timed_out": timed_out,
         "cancelled": cancelled,

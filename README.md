@@ -4,8 +4,8 @@
 
 A lightweight, **single-entry, guardrail-first Agent Skill** with an optional **zero-dependency Python runner** for bidirectional, user-authorized task delegation across local coding agent CLIs:
 
-- **Codex CLI** (`codex exec` / `codex exec resume`)
-- **Claude Code CLI** (`claude -p` / `claude -p --resume`)
+- **Codex CLI** (`run`, `resume`, `fork`, `review`)
+- **Claude Code CLI** (`run`, `resume`, `fork`)
 - **Antigravity CLI** (`agy -p` / `agy -p --conversation`)
 - **DeepSeek Harness** (`dsh --profile sdk` over bidirectional stdio JSON-RPC 2.0, with programmatic approval allowlist/hooks and live ledger/heartbeat)
 - **Custom local backends** via `~/.config/delegate-agent/` (for private, niche, or internal CLIs)
@@ -42,6 +42,7 @@ delegate-agent/
 │   └── _template.md               # Template for custom local or community backends
 ├── scripts/
 │   ├── delegate.py                # Optional zero-dependency Python 3.10+ runner
+│   ├── stream_monitor.py          # Live status, NDJSON capture and recent runs
 │   └── dsh_sdk.py                 # Zero-dependency DSH stdio JSON-RPC client, approval policy/hook & ledger
 ├── examples/
 │   ├── local.example.md           # Template for ~/.config/delegate-agent/local.md
@@ -100,13 +101,8 @@ python3 "$DELEGATE_PY" run \
   --mode workspace-write \
   --spec-file /tmp/spec.md
 
-# 4. Resume the exact session for bounded rework
-python3 "$DELEGATE_PY" resume \
-  --backend claude \
-  --cwd /abs/path/to/repo \
-  --mode workspace-write \
-  --session-id "<SESSION_ID>" \
-  --spec-file /tmp/followup.md
+# 4. Continue using the path in artifacts.receipt
+python3 "$DELEGATE_PY" resume --receipt /abs/receipt.json --spec-text "Verify the fix."
 ```
 
 ### Windows (PowerShell)
@@ -126,9 +122,53 @@ python -B $DelegatePy run `
 
 > **Note**: PowerShell uses backtick `` ` `` (not `\`) for line continuation. Passing UTF-8 specs via `--spec-file` avoids PowerShell 5.1 vs. PowerShell 7 pipeline encoding differences.
 
+### Follow a run or recover a session
+
+```bash
+python3 "$DELEGATE_PY" run --backend codex --cwd /abs/project --spec-text "Check test coverage." --stream-progress
+python3 "$DELEGATE_PY" status --running-only --cwd /abs/project
+python3 "$DELEGATE_PY" status --run-id RUN_ID
+python3 "$DELEGATE_PY" fork --receipt /abs/receipt.json --spec-file /tmp/alternative.md
+python3 "$DELEGATE_PY" review --cwd /abs/project --uncommitted
+```
+
+Use one of `--spec-text`, `--spec-file FILE` or `--spec-file -` (stdin). Prefer a UTF-8 file for multiline or private prompts. Each worker defaults to 1,800 seconds. `--timeout 0` waits indefinitely. The maximum finite timeout is 365 days. Codex and Claude report changes and a 30-second quiet keepalive on stderr with `--stream-progress`. Stdout stays machine-readable.
+
+- `status` lists ten recent runs by default. Use `--limit N` or inspect one via `--run-dir DIR`, `--status-file FILE` or `--run-id ID`. The runner keeps 30 entries in `delegate-agent-runs.json` under `DELEGATE_AGENT_STATE_DIR` or the system temp directory. Set a private state directory on shared hosts. Registry writes are best effort. Protect logs and snapshots because they may contain prompts, commands and output.
+- After a timeout, cancellation or failed turn, inspect `activity_summary` and the working tree before retrying. The last message may be partial. `resumable` means a non-ephemeral session ID was captured. Backend retention still applies.
+- `resume` works across all four backends. `fork` branches a Codex or Claude session. A receipt supplies backend, cwd and session ID. Explicit values must match. Without a receipt, specify all three. Reconfirm high tiers and inherited full access. Codex and Claude `--ephemeral` sessions leave local artifacts and cannot be resumed.
+- [Codex](references/codex.md) uses `-c approval_policy="never"` by default. `--codex-approve-for-me` selects the workspace-write preset for a new run. Native review explicitly selects read-only unless full access is authorized. Choose one target (`--uncommitted`, `--base` or `--commit` with optional `--title`) or a custom prompt. For both, use `run --mode read-only`. Repeat `-i FILE` for images on run, resume or fork.
+- [Claude](references/claude.md) streams JSONL and accepts `--output-schema`, `--max-budget-usd`, `--fallback-model` and `--claude-restricted`. [DSH](references/dsh.md) keeps its SDK approval ledger. [Antigravity](references/antigravity.md) returns its JSON result at exit.
+
+### Run independent jobs in parallel
+
+Save a JSON array or an object like this as `jobs.json`. Replace placeholder paths with existing absolute directories.
+
+```json
+{
+  "max_concurrency": 2,
+  "jobs": [
+    {"id": "diff", "action": "review", "cwd": "/abs/project", "base": "main"},
+    {"id": "tests", "backend": "claude", "cwd": "/abs/project", "spec_text": "Find untested cases."}
+  ]
+}
+```
+
+```bash
+python3 "$DELEGATE_PY" batch --manifest jobs.json --dry-run
+python3 "$DELEGATE_PY" batch --manifest jobs.json --fail-fast --stream-progress
+```
+
+- `--manifest -` reads stdin. `--max-concurrency N` overrides the manifest (default 3). Job fields use snake_case CLI names. Use arrays for repeated options, JSON booleans for switches, and `"worktree": true` for a bare flag. Omitted IDs become `job-1`, `job-2` and so on. The default action is `run`.
+- All jobs pass preflight before launch. Unknown keys, overlapping writable directories and duplicate named worktrees in the same checkout block the batch. Worktrees isolate the cwd. Shared `--add-dir` roots still count. Unsafe reviews and writable resumes participate in conflict checks. Use `--allow-shared-write-cwd` only for intentional overlap.
+- Authorize full access with `batch --confirm-unsafe` and high tiers with `batch --confirm-high-tier`, including inherited privileges, costly fallbacks and discovered DSH models. Manifest confirmation fields grant no authority. Inspect `binary`, `approval_hook` and `dsh_patch` before permitting them with `--allow-manifest-overrides`.
+- `--fail-fast` skips queued jobs and lets active jobs finish. Ctrl+C cancels workers and exits 130. Other exits are 0 for success, 1 for job failures and 2 for preflight blocks.
+- Read `batch-status.json` and the ordered `jobs` summaries. Each job directory uses `status.json`, `receipt.json` and `final.md`. Standalone runs use `<backend>-status.json`, `<backend>-receipt.json` and `<backend>-final.md`.
+- Children receive `DELEGATE_AGENT_DEPTH`, `DELEGATE_AGENT_CALLER_RUN_ID` and `DELEGATE_AGENT_BACKEND`. The depth limit defaults to one. Use `DELEGATE_AGENT_MAX_DEPTH` or `--allow-nested` for explicitly authorized multi-hop work. Batch siblings occupy the same level.
+
 ### Compact JSON Output
 
-Every `run` / `resume` invocation streams raw logs into an isolated per-run scratch subdirectory and prints a small, predictable JSON summary to `stdout`:
+Each worker streams raw logs into an isolated per-run scratch subdirectory and prints a small, predictable JSON summary to `stdout`:
 
 ```json
 {
@@ -141,6 +181,8 @@ Every `run` / `resume` invocation streams raw logs into an isolated per-run scra
   "exit_code": 0,
   "process_tree_terminated": null,
   "session_id": "conv-1234",
+  "resumable": true,
+  "activity_summary": {"event_count": 1, "command_count": 0, "files_changed": [], "files_changed_count": 0},
   "cwd": "/abs/path/to/repo",
   "resolved_binary": "/usr/local/bin/agy",
   "mode": "workspace-write",
@@ -162,6 +204,7 @@ Every `run` / `resume` invocation streams raw logs into an isolated per-run scra
     "final_message": "/tmp/delegate-antigravity-.../antigravity-final.md",
     "raw_stdout": "/tmp/delegate-antigravity-.../antigravity-stdout.json",
     "raw_stderr": "/tmp/delegate-antigravity-.../antigravity-stderr.log",
+    "status_file": "/tmp/delegate-antigravity-.../antigravity-status.json",
     "receipt": "/tmp/delegate-antigravity-.../antigravity-receipt.json"
   }
 }
@@ -176,8 +219,8 @@ Every `run` / `resume` invocation streams raw logs into an isolated per-run scra
 - **Fail-closed parsing & artifact isolation**: `--dry-run` creates zero files/directories. Real runs allocate an isolated subdirectory per `run_id` so stale outputs are never reused. Malformed/empty JSON envelopes fail closed with `invalid_backend_output`.
 - **Known limitations**:
   - Isolation strength varies by CLI: Codex uses OS sandboxing (`os_sandbox`), DeepSeek Harness combines workspace sandboxing with approval gating (`workspace_sandbox`), Antigravity `--sandbox` is best-effort (`best_effort_sandbox`), and Claude Code enforces permission modes (`permission_mode_only`) plus `--tools` / `--disallowed-tools`.
-  - `codex resume` inherits its original session's sandbox and model: pass `--receipt <artifacts.receipt>` on `resume` to machine-verify the original `cwd`, `session_id`, cost tier, and sandbox (without `--receipt`, summary reports `inherited_unverified`).
-  - On Windows, npm-installed CLIs (e.g. `claude.cmd`) run through a `.cmd` shim; the runner passes spec bodies via `stdin` and rejects shell metacharacters in CLI flags, and rejects passing Antigravity's `argv` spec through a `.cmd` shim or above 24,000 characters.
+  - On Codex resume and fork, `receipt_verified` confirms local receipt matching only. `-C` and `-s` enforce the launch directory and confined sandbox. Choose `--mode`, inherit a safe receipt mode or default to read-only.
+  - Windows prefers the native Claude executable beside an auto-discovered npm launcher and preserves explicit `--binary` wrappers. Batch shims reject shell metacharacters. Antigravity requires a native executable and a prompt of at most 24,000 characters on Windows.
   - `soft_denied_warnings` is a best-effort `stderr` heuristic; always verify `git diff` and tests independently.
 
 ## Local Overrides & Custom Backends
@@ -187,12 +230,12 @@ Keep machine-specific proxies, model aliases, and private CLIs out of Git by pla
 - `~/.config/delegate-agent/local.md` — personal model aliases, local proxy notes, and custom backend registry (see [examples/local.example.md](./examples/local.example.md)).
 - `~/.config/delegate-agent/backends/<name>.md` — reference doc for any additional CLI (see [references/_template.md](./references/_template.md)).
 
-**Trust boundary**: Custom backends are documentation-level extensions for the main agent, not executable runner plugins (`scripts/delegate.py` executes the built-in `codex`, `claude`, `antigravity`, and `dsh` backends). The runner stays stateless and never reads `local.md`; local aliases cannot bypass user confirmation gates.
+**Trust boundary**: Custom backends are documentation-level extensions for the main agent, not executable runner plugins (`scripts/delegate.py` executes the built-in `codex`, `claude`, `antigravity`, and `dsh` backends). The runner never reads `local.md` and local aliases cannot bypass user confirmation gates.
 
 ## Compatibility & Tested Versions
 
 - **Runner**: Python 3.10+ (standard library only; verified in CI on Ubuntu and Windows).
-- **Codex CLI**: tested against `0.170.0` (`codex exec --json -o`, `codex exec resume`).
+- **Codex CLI**: targets `0.177.4` for native fork and review. Check your installed CLI's help for flag support.
 - **Claude Code CLI**: requires `v2.1.259+` for `--permission-prompts none` (tested against `2.1.332`).
 - **Antigravity CLI**: tested against `1.5.x` (`agy -p --output-format json --sandbox`).
 - **DeepSeek Harness CLI (`dsh`)**: tested against `0.2.2-rc.5` (`dsh --profile sdk` JSON-RPC 2.0 stdio).
@@ -200,10 +243,10 @@ Keep machine-specific proxies, model aliases, and private CLIs out of Git by pla
 ## Running Tests
 
 ```bash
-python3 -m unittest discover -s tests -v
+python3 -B -m unittest discover -s tests -v
 ```
 
-All tests run completely offline using mocks—zero network requests or paid API calls.
+The suite uses mocks and local subprocesses. It runs offline without model calls.
 
 ## License
 

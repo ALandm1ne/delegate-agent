@@ -11,6 +11,9 @@ efficiency.
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, TimeoutError as FutureTimeout, wait
+from dataclasses import dataclass
+import math
 import json
 import os
 from pathlib import Path, PureWindowsPath
@@ -19,11 +22,16 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import Any
 import uuid
 
+if __name__ == "__main__":
+    sys.dont_write_bytecode = True  # Even dry runs should leave the skill directory untouched.
+
 import dsh_sdk
+import stream_monitor
 
 BUILT_IN_BACKENDS: dict[str, str] = {
     "codex": "codex",
@@ -46,7 +54,7 @@ BACKEND_CAPABILITIES: dict[str, dict[str, Any]] = {
         "efforts": frozenset({"low", "medium", "high", "xhigh", "max"}),
         "supports_worktree": True,
         "worktree_accepts_name": True,
-        "supports_output_schema": False,
+        "supports_output_schema": True,
         "supports_skip_git_repo_check": False,
         "supports_claude_tools": True,
         "supports_dsh_controls": False,
@@ -71,6 +79,11 @@ BACKEND_CAPABILITIES: dict[str, dict[str, Any]] = {
     },
 }
 
+MAX_TIMEOUT = 365 * 86400
+UNSAFE_MODES = {
+    "codex": "danger-full-access", "claude": "bypassPermissions",
+    "antigravity": "dangerously-skip-permissions", "dsh": "danger-full-access",
+}
 HIGH_COST_EFFORTS: frozenset[str] = frozenset({"xhigh", "max", "ultra"})
 HIGH_COST_MODEL_RE = re.compile(r"(?:^|[-_:])(xhigh|max|ultra)$", re.IGNORECASE)
 UUID_SESSION_RE = re.compile(
@@ -79,6 +92,10 @@ UUID_SESSION_RE = re.compile(
 )
 
 SOFT_DENIED_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"configured to ask a human for approval", re.IGNORECASE),
+    re.compile(r"immediately rejects approval requests", re.IGNORECASE),
+    re.compile(r"sandbox provisioning", re.IGNORECASE),
+    re.compile(r"not inside a trusted directory", re.IGNORECASE),
     re.compile(r"\bsoft[- ]?denied\b", re.IGNORECASE),
     re.compile(r"\bpermission\s+(?:denied|refused|required)\b", re.IGNORECASE),
     re.compile(r"\brequires?\s+(?:interactive\s+)?approval\b", re.IGNORECASE),
@@ -185,8 +202,8 @@ def validate_directory(raw_path: str, *, label: str = "--cwd") -> Path:
 
 def validate_session_id(backend: str, raw_session_id: str | None) -> str:
     """Validate explicit session/conversation IDs to prevent option injection (e.g. '--last')."""
-    if not raw_session_id or not raw_session_id.strip():
-        raise GuardrailError("resume requires a non-empty --session-id.")
+    if not isinstance(raw_session_id, str) or not raw_session_id.strip():
+        raise GuardrailError("Continuation requires a non-empty --session-id.")
     sid = raw_session_id.strip()
 
     if sid.startswith("-"):
@@ -201,7 +218,7 @@ def validate_session_id(backend: str, raw_session_id: str | None) -> str:
             parsed = uuid.UUID(sid)
         except ValueError as exc:
             raise GuardrailError(
-                f"codex resume requires an explicit UUID --session-id (got: {sid!r})."
+                f"Codex continuation requires an explicit UUID --session-id (got: {sid!r})."
             ) from exc
         return str(parsed)
 
@@ -216,15 +233,9 @@ def is_high_cost_tier(model: str | None, effort: str | None) -> bool:
     return False
 
 
-def load_and_validate_receipt(
-    raw_receipt_path: str,
-    *,
-    backend: str,
-    cwd: Path,
-    validated_sid: str,
-) -> dict[str, Any]:
+def load_and_validate_receipt(args: argparse.Namespace) -> dict[str, Any]:
     """Load and verify a prior run's receipt.json against the current resume target."""
-    path = Path(raw_receipt_path).expanduser()
+    path = Path(args.receipt).expanduser()
     if not path.is_file():
         raise GuardrailError(f"--receipt file does not exist: {path}", category="invalid_receipt")
     try:
@@ -235,42 +246,35 @@ def load_and_validate_receipt(
         raise GuardrailError("--receipt must contain a JSON object.", category="invalid_receipt")
 
     rec_backend = data.get("backend")
-    if rec_backend != backend:
-        raise GuardrailError(
-            f"--receipt backend mismatch: receipt is for {rec_backend!r}, current run is {backend!r}.",
-            category="guardrail_blocked",
-        )
-
+    if not isinstance(rec_backend, str) or rec_backend not in BUILT_IN_BACKENDS:
+        raise GuardrailError("Invalid --receipt backend.", category="invalid_receipt")
+    if args.backend is not None and args.backend != rec_backend:
+        raise GuardrailError("--receipt backend mismatch.")
     rec_sid = data.get("session_id")
-    if not isinstance(rec_sid, str) or not rec_sid.strip():
-        raise GuardrailError(
-            "--receipt is missing a valid non-empty 'session_id' field.",
-            category="invalid_receipt",
-        )
-    rec_sid_clean = rec_sid.strip()
-    if backend == "codex":
-        try:
-            sid_matches = str(uuid.UUID(rec_sid_clean)) == validated_sid
-        except ValueError as exc:
-            raise GuardrailError(
-                f"--receipt contains invalid Codex UUID session_id: {rec_sid!r}.",
-                category="invalid_receipt",
-            ) from exc
-    else:
-        sid_matches = rec_sid_clean == validated_sid
-    if not sid_matches:
-        raise GuardrailError(
-            f"--receipt session_id mismatch: receipt has {rec_sid!r}, got --session-id {validated_sid!r}.",
-            category="guardrail_blocked",
-        )
+    rec_cwd = data.get("cwd")
+    if not isinstance(rec_sid, str) or not isinstance(rec_cwd, str):
+        raise GuardrailError("Invalid --receipt session_id or cwd.", category="invalid_receipt")
+    try:
+        sid = validate_session_id(rec_backend, rec_sid)
+        cwd = validate_directory(rec_cwd, label="--receipt cwd")
+    except GuardrailError as exc:
+        raise GuardrailError(str(exc), category="invalid_receipt") from exc
+    if args.session_id is not None and validate_session_id(rec_backend, args.session_id) != sid:
+        raise GuardrailError("--receipt session_id mismatch.")
+    if args.cwd is not None and not os.path.samefile(validate_directory(args.cwd), cwd):
+        raise GuardrailError("--receipt cwd mismatch.")
 
-    for bool_field in ("unsafe_full_access", "high_cost_tier"):
+    for bool_field in ("unsafe_full_access", "high_cost_tier", "skip_git_repo_check",
+                       "ephemeral", "codex_approve_for_me", "resumable"):
         if bool_field in data and not isinstance(data[bool_field], bool):
             raise GuardrailError(
                 f"--receipt field '{bool_field}' must be a boolean.",
                 category="invalid_receipt",
             )
+    if data.get("ephemeral") or data.get("resumable") is False:
+        raise GuardrailError("This receipt is explicitly non-resumable.", category="invalid_receipt")
     for opt_str_field in (
+        "fallback_model",
         "requested_mode",
         "backend_permission_mode",
         "sandbox_enforcement",
@@ -291,26 +295,26 @@ def load_and_validate_receipt(
             category="invalid_receipt",
         )
 
-    rec_cwd_raw = data.get("cwd")
-    if not isinstance(rec_cwd_raw, str) or not rec_cwd_raw.strip():
-        raise GuardrailError("--receipt is missing a valid 'cwd' field.", category="invalid_receipt")
-    try:
-        rec_cwd = Path(rec_cwd_raw).expanduser().resolve(strict=True)
-    except OSError as exc:
-        raise GuardrailError(f"--receipt cwd cannot be resolved: {rec_cwd_raw} ({exc})", category="invalid_receipt") from exc
+    unsafe = data.get("unsafe_full_access", False)
+    permission = data.get("backend_permission_mode")
+    disabled = data.get("sandbox_enforcement") == "disabled_unsafe"
+    if unsafe != disabled or (unsafe and permission not in (None, UNSAFE_MODES[rec_backend])) or (
+        not unsafe and permission in UNSAFE_MODES.values()
+    ):
+        raise GuardrailError("Contradictory permission fields in --receipt.", category="invalid_receipt")
+    if rec_backend == "codex" and permission in ("read-only", "workspace-write"):
+        if rec_mode is None:
+            data["requested_mode"] = permission
+        elif rec_mode != permission:
+            raise GuardrailError("Contradictory Codex modes in --receipt.", category="invalid_receipt")
+    if data.get("fallback_model") is not None:
+        names = validate_fallback(data["fallback_model"], args.confirm_high_tier)
+        if any(is_high_cost_tier(name, None) for name in names.split(",")):
+            data["high_cost_tier"] = True
 
-    same_cwd = rec_cwd == cwd
-    if not same_cwd:
-        try:
-            same_cwd = os.path.samefile(rec_cwd, cwd)
-        except OSError:
-            same_cwd = False
-    if not same_cwd:
-        raise GuardrailError(
-            f"--receipt cwd mismatch: original session ran in {rec_cwd}, current --cwd is {cwd}.",
-            category="guardrail_blocked",
-        )
-
+    args.backend, args.cwd, args.session_id = rec_backend, str(cwd), sid
+    if rec_backend == "codex" and data.get("skip_git_repo_check"):
+        args.skip_git_repo_check = True
     return data
 
 
@@ -321,31 +325,9 @@ def resolve_permission_plan(
 ) -> dict[str, Any]:
     """Single source of truth for permissions shared by argv, dry-run, and summary."""
     backend = args.backend
-    if args.action == "resume" and backend == "codex":
-        if receipt is not None:
-            rec_unsafe = bool(receipt.get("unsafe_full_access"))
-            rec_req_mode = str(receipt.get("requested_mode") or "inherited_unverified")
-            rec_backend_perm = str(receipt.get("backend_permission_mode") or "inherited_unverified")
-            rec_enforcement = str(receipt.get("sandbox_enforcement") or "inherited_unverified")
-            return {
-                "effective_mode": "unsafe-full-access" if rec_unsafe else rec_req_mode,
-                "requested_mode": rec_req_mode,
-                "backend_permission_mode": rec_backend_perm,
-                "unsafe_full_access": rec_unsafe,
-                "sandbox_enforcement": rec_enforcement,
-                "receipt_verified": True,
-            }
-        return {
-            "effective_mode": "inherited_unverified",
-            "requested_mode": "inherited_unverified",
-            "backend_permission_mode": "inherited_unverified",
-            "unsafe_full_access": False,
-            "sandbox_enforcement": "inherited_unverified",
-            "receipt_verified": False,
-        }
-
+    # Continuations inherit a requested mode, never an old sandbox enforcement claim.
     inherited_unsafe = (
-        args.action == "resume"
+        args.action in ("resume", "fork")
         and receipt is not None
         and args.mode is None
         and not args.unsafe_full_access
@@ -354,18 +336,13 @@ def resolve_permission_plan(
     rec_req_mode = str(receipt.get("requested_mode") or "") if receipt is not None else ""
     if args.mode is not None:
         requested_mode = args.mode
-    elif args.action == "resume" and rec_req_mode in ("read-only", "workspace-write"):
+    elif args.action in ("resume", "fork") and rec_req_mode in ("read-only", "workspace-write"):
         requested_mode = rec_req_mode
     else:
         requested_mode = "read-only"
 
     if args.unsafe_full_access or inherited_unsafe:
-        backend_perm = {
-            "codex": "danger-full-access",
-            "claude": "bypassPermissions",
-            "antigravity": "dangerously-skip-permissions",
-            "dsh": "danger-full-access",
-        }[backend]
+        backend_perm = UNSAFE_MODES[backend]
         return {
             "effective_mode": "unsafe-full-access",
             "requested_mode": requested_mode,
@@ -400,20 +377,34 @@ def resolve_permission_plan(
     }
 
 
+def validate_fallback(raw: str, confirmed: bool) -> str:
+    names = [part.strip() for part in raw.split(",")]
+    if any(not item or item.startswith("-") or any(c.isspace() for c in item) for item in names):
+        raise GuardrailError("--fallback-model requires a non-empty name at every position.")
+    if not confirmed and any(is_high_cost_tier(item, None) for item in names):
+        raise GuardrailError("High-consumption fallback requires --confirm-high-tier.")
+    return ",".join(names)
+
+
 def enforce_guardrails(
     args: argparse.Namespace,
 ) -> tuple[Path, list[Path], str | None, dict[str, Any] | None, Path | None]:
     """Run all deterministic workspace, capability, sandbox, receipt, and cost-tier guardrails."""
+    continuing = args.action in ("resume", "fork")
+    receipt = load_and_validate_receipt(args) if continuing and args.receipt is not None else None
+    if args.backend is None or args.cwd is None or (continuing and args.session_id is None):
+        raise GuardrailError("Supply --receipt or all of --backend, --cwd and --session-id."
+                             if continuing else "An explicit --cwd and backend are required.")
     caps = BACKEND_CAPABILITIES[args.backend]
     cwd = validate_directory(args.cwd, label="--cwd")
     add_dirs = [validate_directory(d, label="--add-dir") for d in (args.add_dir or [])]
 
-    if args.timeout < 0:
-        raise GuardrailError("--timeout must be >= 0 (use 0 for no runner timeout).")
+    if not 0 <= args.timeout <= MAX_TIMEOUT:
+        raise GuardrailError(f"--timeout must be between 0 and {MAX_TIMEOUT} seconds.")
     if args.preview_chars < 0:
         raise GuardrailError("--preview-chars must be >= 0.")
 
-    if args.model is not None and not args.model.strip():
+    if args.model is not None and (not args.model.strip() or args.model.startswith("-")):
         raise GuardrailError("--model must be a non-empty model slug (omit to inherit default).")
     if args.dsh_provider is not None and not args.dsh_provider.strip():
         raise GuardrailError("--dsh-provider must be a non-empty provider name (omit to inherit default).")
@@ -437,64 +428,70 @@ def enforce_guardrails(
             "per-run user authorization and --confirm-unsafe."
         )
 
-    validated_sid: str | None = None
-    receipt: dict[str, Any] | None = None
-    inherited_unsafe = False
-    if args.action == "resume":
-        validated_sid = validate_session_id(args.backend, args.session_id)
-        if args.backend == "codex":
-            if (
-                args.unsafe_full_access
-                or args.add_dir
-                or args.worktree is not None
-                or args.mode is not None
-            ):
-                raise GuardrailError(
-                    "codex exec resume inherits the original session's workspace and sandbox; "
-                    "do not pass --mode, --add-dir, --worktree, or --unsafe-full-access on resume "
-                    "(start a fresh `run` if sandbox/workspace must change)."
-                )
-            if args.skip_git_repo_check:
-                raise GuardrailError(
-                    "codex exec resume does not accept --skip-git-repo-check through this runner; "
-                    "start a fresh `run` if needed."
-                )
+    validated_sid = validate_session_id(args.backend, args.session_id) if continuing else None
+    if args.action == "fork" and args.backend not in ("codex", "claude"):
+        raise GuardrailError("Only Codex and Claude support fork.", category="unsupported_capability")
+    if args.backend == "codex":
+        if continuing and args.add_dir:
+            raise GuardrailError("Codex resume/fork cannot set --add-dir. Start a fresh run.")
+        if args.worktree is not None and (args.action in ("resume", "review") or args.ephemeral):
+            raise GuardrailError("Codex --worktree is incompatible with resume, review and --ephemeral.")
+    if args.fork_session and args.action != "resume":
+        raise GuardrailError("--fork-session is only valid with resume.")
 
-        if args.receipt:
-            receipt = load_and_validate_receipt(
-                args.receipt,
-                backend=args.backend,
-                cwd=cwd,
-                validated_sid=validated_sid,
-            )
-            eff_model = args.model if args.model is not None else receipt.get("model")
-            eff_effort = args.effort if args.effort is not None else receipt.get("effort")
-            inherited_high_tier = bool(receipt.get("high_cost_tier")) and (
-                args.model is None and args.effort is None
-            )
-            if (inherited_high_tier or is_high_cost_tier(eff_model, eff_effort)) and not args.confirm_high_tier:
-                raise GuardrailError(
-                    "Resuming a session created with a high-consumption tier (from --receipt) "
-                    "requires explicit user confirmation and --confirm-high-tier."
-                )
-            inherited_unsafe = (
-                bool(receipt.get("unsafe_full_access"))
-                and args.mode is None
-                and not args.unsafe_full_access
-            )
-            if (
-                (args.backend == "codex" and bool(receipt.get("unsafe_full_access")))
-                or inherited_unsafe
-            ) and not args.confirm_unsafe:
-                raise GuardrailError(
-                    "Resuming a session created with --unsafe-full-access (from --receipt) "
-                    "requires --confirm-unsafe (or an explicit --mode downgrade on non-Codex backends)."
-                )
-    else:
-        if args.fork_session:
-            raise GuardrailError("--fork-session is only valid with `resume` (not `run`).")
+    inherited_unsafe = bool(receipt and receipt.get("unsafe_full_access") and args.mode is None)
+    if receipt and (receipt.get("high_cost_tier") or is_high_cost_tier(
+        receipt.get("model"), receipt.get("effort")
+    )) and not args.confirm_high_tier:
+        raise GuardrailError("A high-consumption --receipt requires --confirm-high-tier.")
+    if inherited_unsafe and not args.confirm_unsafe:
+        raise GuardrailError("Unsafe --receipt requires --confirm-unsafe or an explicit --mode downgrade.")
+
+    if args.action == "review":
+        if args.backend != "codex":
+            raise GuardrailError("Native review requires Codex. Use run --mode read-only for this backend.")
+        if args.mode is not None or args.add_dir or args.output_schema is not None or args.image:
+            raise GuardrailError("Review does not support --mode, --add-dir, --output-schema or --image.")
+        targets = [value for value in (args.base, args.commit) if value is not None]
+        target_count = len(targets) + int(args.uncommitted)
+        if target_count > 1 or any(not v.strip() or v.startswith("-") for v in targets):
+            raise GuardrailError("Select one valid target from --uncommitted, --base or --commit.")
+        if args.title is not None and (
+            not args.commit or not args.title.strip() or args.title.lstrip().startswith("-")
+            or not args.title.isprintable()
+        ):
+            raise GuardrailError("Use --title with --commit and a printable title that does not start with a dash.")
+        custom = args.spec_file is not None or args.spec_text is not None
+        if custom and target_count:
+            raise GuardrailError("codex exec review treats a diff target and custom prompt as mutually exclusive. "
+                                 "Use run --mode read-only for both.")
+        if not custom and not target_count:
+            raise GuardrailError("Review requires --uncommitted, --base, --commit or a custom spec.")
+
+    if args.codex_approve_for_me and not (
+        args.backend == "codex" and args.action == "run" and args.mode == "workspace-write"
+        and not args.unsafe_full_access
+    ):
+        raise GuardrailError("--codex-approve-for-me requires a confined Codex run with --mode workspace-write.")
+    if args.ephemeral and args.backend not in ("codex", "claude"):
+        raise GuardrailError("--ephemeral requires Codex or Claude.")
+    if args.image and args.backend != "codex":
+        raise GuardrailError("--image requires Codex.")
+    for image in args.image:
+        if "," in image or "," in str(Path(image).expanduser().resolve()):
+            raise GuardrailError("Codex splits image paths at commas. Choose a path without commas.")
+        if not Path(image).expanduser().is_file():
+            raise GuardrailError(f"--image must be a regular file: {image}")
+    if args.max_budget_usd is not None and (not math.isfinite(args.max_budget_usd) or args.max_budget_usd <= 0):
+        raise GuardrailError("--max-budget-usd must be positive and finite.")
+    if args.fallback_model is not None:
+        args.fallback_model = validate_fallback(args.fallback_model, args.confirm_high_tier)
+    if args.claude_restricted and (args.unsafe_full_access or inherited_unsafe):
+        raise GuardrailError("--claude-restricted conflicts with unsafe full access.")
 
     if args.worktree is not None:
+        if args.worktree.startswith("-"):
+            raise GuardrailError("Worktree names cannot be flags.")
         if not caps["supports_worktree"]:
             raise GuardrailError(
                 f"Backend '{args.backend}' does not expose a native --worktree flag; create a "
@@ -507,11 +504,13 @@ def enforce_guardrails(
             )
 
     if not caps["supports_claude_tools"] and (
-        args.tools is not None or args.allowed_tools or args.disallowed_tools or args.fork_session
+        args.tools is not None or args.allowed_tools is not None or args.disallowed_tools is not None
+        or args.fork_session or args.max_budget_usd is not None or args.fallback_model is not None
+        or args.claude_restricted
     ):
         raise GuardrailError(
-            "--tools, --allowed-tools, --disallowed-tools, and --fork-session are only supported "
-            "for --backend claude."
+            "Tool controls, --fork-session, --max-budget-usd, --fallback-model and "
+            "--claude-restricted are only supported for --backend claude."
         )
 
     if not caps["supports_dsh_controls"] and (
@@ -520,16 +519,15 @@ def enforce_guardrails(
         or args.dsh_approve_tools is not None
         or args.approval_hook is not None
         or args.approval_hook_timeout is not None
-        or args.stream_stderr
         or args.dsh_goal
     ):
         raise GuardrailError(
             "--dsh-provider, --dsh-patch, --dsh-approve-tools, --approval-hook, "
-            "--approval-hook-timeout, --stream-stderr, and --dsh-goal are only supported for --backend dsh."
+            "--approval-hook-timeout, and --dsh-goal are only supported for --backend dsh."
         )
 
-    if args.approval_hook_timeout is not None and args.approval_hook_timeout <= 0:
-        raise GuardrailError("--approval-hook-timeout must be a positive integer.")
+    if args.approval_hook_timeout is not None and not 0 < args.approval_hook_timeout <= MAX_TIMEOUT:
+        raise GuardrailError(f"--approval-hook-timeout must be between 1 and {MAX_TIMEOUT} seconds.")
 
     if args.backend == "dsh" and args.dsh_approve_tools is not None:
         effective_unsafe = bool(args.unsafe_full_access or inherited_unsafe)
@@ -580,7 +578,7 @@ def enforce_guardrails(
     if not caps["supports_skip_git_repo_check"] and args.skip_git_repo_check:
         raise GuardrailError("--skip-git-repo-check is only supported for --backend codex.")
 
-    if args.output_schema:
+    if args.output_schema is not None:
         if not caps["supports_output_schema"]:
             raise GuardrailError(
                 f"--output-schema is not supported by this runner for backend '{args.backend}'."
@@ -588,6 +586,15 @@ def enforce_guardrails(
         schema_path = Path(args.output_schema).expanduser()
         if not schema_path.is_file():
             raise GuardrailError(f"--output-schema file does not exist: {schema_path}")
+
+        if args.backend == "claude":
+            try:
+                schema = json.loads(schema_path.read_text(encoding="utf-8-sig"))
+                if not isinstance(schema, dict):
+                    raise ValueError("expected an object")
+                args.claude_schema = json.dumps(schema, separators=(",", ":"), allow_nan=False)
+            except (OSError, ValueError) as exc:
+                raise GuardrailError(f"Invalid --output-schema JSON object: {exc}") from exc
 
     return cwd, add_dirs, validated_sid, receipt, approval_hook_path
 
@@ -636,7 +643,7 @@ def _trusted_path_dirs(path_env: str | None = None) -> list[Path]:
         if key in seen:
             continue
         seen.add(key)
-        if p.is_dir():
+        if os.path.isdir(p):
             dirs.append(p)
     return dirs
 
@@ -651,6 +658,14 @@ def _windows_ordered_exts(pathext: str | None = None) -> list[str]:
     native = [e for e in exts if e in (".exe", ".com")]
     others = [e for e in exts if e not in (".exe", ".com")]
     return native + others
+
+
+def _native_binary(path: Path, backend: str, is_windows: bool) -> str:
+    if is_windows and backend == "claude" and path.name.lower() in ("claude.cmd", "claude.bat"):
+        native = path.parent / "node_modules" / "@anthropic-ai" / "claude-code" / "bin" / "claude.exe"
+        if os.path.isfile(native):
+            return str(native)
+    return str(path)
 
 
 def resolve_binary(
@@ -681,7 +696,7 @@ def resolve_binary(
                 f"--binary with path separators must be an absolute path (got: {name!r})."
             )
         if candidate.is_file() and (on_windows or os.access(candidate, os.X_OK)):
-            return str(candidate.resolve())
+            return str(candidate)
         return None
 
     dirs = _trusted_path_dirs(path_env)
@@ -693,8 +708,8 @@ def resolve_binary(
         for directory in dirs:
             for cand_name in candidate_names:
                 cand = directory / cand_name
-                if cand.is_file():
-                    return str(cand)
+                if os.path.isfile(cand):
+                    return str(cand) if override is not None else _native_binary(cand, backend, on_windows)
         if override is None and backend == "dsh":
             raw_local = os.environ.get("LOCALAPPDATA", "") if localappdata is None else localappdata
             if raw_local and raw_local.strip():
@@ -710,13 +725,13 @@ def resolve_binary(
                         / "bin"
                         / "dsh.cmd"
                     )
-                    if bundled.is_file():
+                    if os.path.isfile(bundled):
                         return str(bundled)
         return None
 
     for directory in dirs:
         cand = directory / name
-        if cand.is_file() and os.access(cand, os.X_OK):
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
             return str(cand)
     return None
 
@@ -753,7 +768,7 @@ def validate_argv_for_executable(
         for arg in cmd[1:]:
             if WINDOWS_CMD_UNSAFE_RE.search(arg):
                 raise GuardrailError(
-                    f"Refusing to pass shell-sensitive characters in argument {arg!r} "
+                    "Refusing to pass shell-sensitive characters in a command argument "
                     f"to Windows batch shim {executable!r}."
                 )
 
@@ -775,58 +790,58 @@ def build_command(
     backend_perm = permission_plan["backend_permission_mode"]
 
     if backend == "codex":
-        if args.action == "run":
-            cmd = [
-                executable,
-                "exec",
-                "-C",
-                str(cwd),
-                "-s",
-                backend_perm,
-                "--json",
-                "-o",
-                str(final_message_path),
-            ]
-            for extra in add_dirs:
-                cmd.extend(["--add-dir", str(extra)])
-            if args.worktree is not None:
-                cmd.append("--worktree")
-            if args.skip_git_repo_check:
-                cmd.append("--skip-git-repo-check")
-            if args.model:
-                cmd.extend(["-m", args.model])
-            if args.effort:
-                cmd.extend(["-c", f'model_reasoning_effort="{args.effort}"'])
-            if args.output_schema:
-                cmd.extend(["--output-schema", str(Path(args.output_schema).expanduser().resolve())])
-            cmd.append("-")
-            return cmd, spec_text
-
-        # codex exec resume [OPTIONS] <SESSION_ID> -
-        cmd = [
-            executable,
-            "exec",
-            "resume",
-            "--json",
-            "-o",
-            str(final_message_path),
-        ]
+        cmd = [executable, "exec"]
+        bypass = permission_plan["unsafe_full_access"] and args.action != "run"
+        # The launch directory, sandbox and approval policy belong to exec itself.
+        if args.action != "review":
+            cmd.extend(["-C", str(cwd)])
+        if args.codex_approve_for_me:
+            cmd.append("--approve-for-me")
+        elif not bypass:
+            cmd.extend(["-s", backend_perm, "-c", 'approval_policy="never"'])
+        if args.action != "run":
+            cmd.append(args.action)
+        if bypass:
+            cmd.append("--dangerously-bypass-approvals-and-sandbox")
+        for extra in add_dirs:
+            cmd.extend(["--add-dir", str(extra)])
+        # A following option terminates the variadic image list before the prompt.
+        for image in args.image:
+            cmd.extend(["-i", str(Path(image).expanduser().resolve())])
+        cmd.extend(["--json", "-o", str(final_message_path)])
+        if args.worktree is not None:
+            cmd.append("--worktree")
+        if args.skip_git_repo_check:
+            cmd.append("--skip-git-repo-check")
+        if args.ephemeral:
+            cmd.append("--ephemeral")
         if args.model:
             cmd.extend(["-m", args.model])
         if args.effort:
             cmd.extend(["-c", f'model_reasoning_effort="{args.effort}"'])
         if args.output_schema:
             cmd.extend(["--output-schema", str(Path(args.output_schema).expanduser().resolve())])
-        assert validated_session_id is not None
-        cmd.extend([validated_session_id, "-"])
+        if args.action == "review" and not spec_text:
+            if args.uncommitted:
+                cmd.append("--uncommitted")
+            elif args.base:
+                cmd.extend(["--base", args.base])
+            else:
+                cmd.extend(["--commit", args.commit])
+                if args.title:
+                    cmd.extend(["--title", args.title])
+            return cmd, None
+        if validated_session_id is not None:
+            cmd.append(validated_session_id)
+        cmd.append("-")
         return cmd, spec_text
 
     if backend == "claude":
         cmd = [executable, "-p"]
-        if args.action == "resume":
+        if args.action in ("resume", "fork"):
             assert validated_session_id is not None
             cmd.extend(["--resume", validated_session_id])
-            if args.fork_session:
+            if args.fork_session or args.action == "fork":
                 cmd.append("--fork-session")
 
         cmd.extend([
@@ -835,8 +850,19 @@ def build_command(
             "--permission-prompts",
             "none",
             "--output-format",
-            "json",
+            "stream-json",
+            "--verbose",
         ])
+        if args.output_schema:
+            cmd.extend(["--json-schema", args.claude_schema])
+        if args.max_budget_usd is not None:
+            cmd.extend(["--max-budget-usd", str(args.max_budget_usd)])
+        if args.fallback_model:
+            cmd.extend(["--fallback-model", args.fallback_model])
+        if args.claude_restricted:
+            cmd.append("--restricted")
+        if args.ephemeral:
+            cmd.append("--no-session-persistence")
 
         for extra in add_dirs:
             cmd.extend(["--add-dir", str(extra)])
@@ -993,60 +1019,6 @@ def truncate_preview(text: str, limit: int) -> tuple[str, bool]:
     return text[:limit] + "\n... [truncated; read artifacts.final_message for full output]", True
 
 
-def _parse_codex_jsonl(stdout: str) -> dict[str, Any]:
-    """Parse Codex `--json` JSONL events from stdout."""
-    session_id: str | None = None
-    last_agent_message = ""
-    structured_error = False
-    error_text: str | None = None
-    usage: Any = None
-    event_count = 0
-
-    for raw_line in stdout.splitlines():
-        line = raw_line.strip()
-        if not line or not line.startswith("{"):
-            continue
-        try:
-            event = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(event, dict):
-            continue
-        event_count += 1
-
-        tid = event.get("thread_id") or event.get("session_id")
-        if isinstance(tid, str) and tid.strip() and not session_id:
-            session_id = tid.strip()
-
-        ev_type = str(event.get("type") or "")
-        if ev_type == "turn.completed" and event.get("usage") is not None:
-            usage = event.get("usage")
-        elif ev_type in ("turn.failed", "error"):
-            structured_error = True
-            err = event.get("error") or event.get("message")
-            if isinstance(err, dict):
-                error_text = str(err.get("message") or json.dumps(err, ensure_ascii=False))
-            elif err:
-                error_text = str(err)
-            else:
-                error_text = f"Codex emitted {ev_type}"
-        elif ev_type == "item.completed":
-            item = event.get("item")
-            if isinstance(item, dict) and item.get("type") == "agent_message":
-                txt = item.get("text")
-                if isinstance(txt, str) and txt.strip():
-                    last_agent_message = txt.strip()
-
-    return {
-        "event_count": event_count,
-        "session_id": session_id,
-        "last_agent_message": last_agent_message,
-        "structured_error": structured_error,
-        "error_text": error_text,
-        "usage": usage,
-    }
-
-
 def parse_backend_output(
     *,
     backend: str,
@@ -1054,6 +1026,8 @@ def parse_backend_output(
     stderr: str,
     final_message_path: Path,
     exit_code: int | None,
+    activity: stream_monitor.Activity | None = None,
+    require_structured: bool = False,
 ) -> dict[str, Any]:
     """Extract session_id, final message, structured error, protocol validity, and usage."""
     session_id: str | None = None
@@ -1063,64 +1037,50 @@ def parse_backend_output(
     error_text: str | None = None
     usage: Any = None
 
-    if backend == "codex":
-        jsonl = _parse_codex_jsonl(stdout)
-        session_id = jsonl["session_id"]
-        structured_error = jsonl["structured_error"]
-        error_text = jsonl["error_text"]
-        usage = jsonl["usage"]
-
-        if not session_id:
-            # Fallback to stderr banner only (never scan arbitrary agent prose)
+    if backend in ("codex", "claude"):
+        activity = activity or stream_monitor.Activity(backend)
+        if not activity.fields["event_count"]:
+            for line in stdout.splitlines():
+                activity.line(line)
+        if backend == "claude" and not activity.result_seen:
+            # Older versions may pretty-print a single JSON envelope.
+            envelope = extract_json_object(stdout)
+            if envelope and envelope.keys() & {"result", "is_error", "structured_output"}:
+                activity.event(envelope)
+        session_id = activity.fields["session_id"]
+        usage = activity.usage
+        structured_error = activity.error is not None
+        error_text = activity.error
+        if backend == "codex" and not session_id:
             match = UUID_SESSION_RE.search(stderr)
             if match:
                 session_id = match.group(1)
-
-        if final_message_path.is_file():
-            final_message = final_message_path.read_text(encoding="utf-8", errors="replace").strip()
-        if not final_message and jsonl["last_agent_message"]:
-            final_message = jsonl["last_agent_message"]
-            final_message_path.write_text(final_message, encoding="utf-8")
-        elif not final_message and stdout.strip() and jsonl["event_count"] == 0:
-            final_message = stdout.strip()
-            final_message_path.write_text(final_message, encoding="utf-8")
-        elif not final_message_path.exists():
-            final_message_path.write_text(final_message, encoding="utf-8")
-
-        if exit_code == 0 and not structured_error and not final_message and jsonl["event_count"] == 0:
+        if backend == "codex":
+            try:
+                if final_message_path.is_file():
+                    final_message = final_message_path.read_text(encoding="utf-8", errors="replace").strip()
+            except OSError:
+                if exit_code == 0 and not structured_error:
+                    raise
+        if not final_message:
+            final_message = activity.message
+            if backend == "claude" and require_structured and activity.structured_output is None:
+                protocol_error = True
+                error_text = error_text or "Claude schema response is missing structured_output."
+                final_message = ""
+            elif activity.structured_output is not None and (require_structured or not final_message):
+                final_message = json.dumps(activity.structured_output, ensure_ascii=False)
+            try:
+                final_message_path.write_text(final_message, encoding="utf-8")
+            except OSError:
+                if exit_code == 0 and not structured_error:
+                    raise
+        if backend == "claude" and not activity.result_seen:
             protocol_error = True
-            error_text = "Codex exited 0 but produced neither a final message nor valid JSONL events."
-
-    elif backend == "claude":
-        data = extract_json_object(stdout)
-        if data is None:
-            final_message = stdout.strip()
+            error_text = "Claude output is missing a valid result envelope."
+        if backend == "codex" and exit_code == 0 and not final_message and not activity.fields["event_count"]:
             protocol_error = True
-            error_text = (
-                "Claude returned empty stdout instead of a JSON envelope."
-                if not final_message
-                else "Failed to parse Claude JSON output envelope."
-            )
-        elif "result" not in data and "is_error" not in data:
-            final_message = json.dumps(data, ensure_ascii=False, indent=2)
-            protocol_error = True
-            error_text = "Claude JSON output is missing expected 'result'/'is_error' fields."
-        else:
-            raw_sid = data.get("session_id")
-            if isinstance(raw_sid, str) and raw_sid.strip():
-                session_id = raw_sid.strip()
-            result_val = data.get("result")
-            if isinstance(result_val, str):
-                final_message = result_val.strip()
-            elif result_val is not None:
-                final_message = json.dumps(result_val, ensure_ascii=False, indent=2)
-            if data.get("is_error") is True:
-                structured_error = True
-                error_text = final_message or str(data.get("error") or "Claude returned is_error=true")
-            usage = data.get("usage")
-            if data.get("total_cost_usd") is not None:
-                usage = {"total_cost_usd": data.get("total_cost_usd"), "tokens": usage}
-        final_message_path.write_text(final_message, encoding="utf-8")
+            error_text = "Codex exited 0 without a final message or valid JSONL events."
 
     elif backend == "antigravity":
         data = extract_json_object(stdout)
@@ -1161,13 +1121,17 @@ def parse_backend_output(
         "final_message": final_message,
         "structured_error": structured_error,
         "protocol_error": protocol_error,
+        "structured_output": activity.structured_output if backend == "claude" else None,
         "error_text": _truncate_text(error_text, MAX_ERROR_TEXT_CHARS) if error_text else None,
         "usage": usage,
     }
 
 
 def sanitize_cmd_for_preview(backend: str, cmd: list[str]) -> list[str]:
-    """Avoid dumping the full Execution Spec text into dry-run command previews."""
+    """Keep inline prompts and schemas out of command previews."""
+    if backend == "claude":
+        return ["<JSON_SCHEMA>" if i and cmd[i - 1] == "--json-schema" else arg
+                for i, arg in enumerate(cmd)]
     if backend == "antigravity":
         sanitized = list(cmd)
         for idx, token in enumerate(sanitized):
@@ -1275,9 +1239,12 @@ def _run_subprocess_streaming(
     raw_stdout_path: Path,
     raw_stderr_path: Path,
     timeout: int,
+    env: dict[str, str] | None = None,
+    monitor: stream_monitor.Heartbeat | None = None,
+    cancellation: stream_monitor.Cancellation | None = None,
 ) -> tuple[int | None, bool, bool, bool]:
     """Run subprocess with streaming log files, OS-backed stdin, and process-tree cleanup."""
-    popen_kwargs: dict[str, Any] = {"cwd": str(cwd)}
+    popen_kwargs: dict[str, Any] = {"cwd": str(cwd), "env": env}
     if os.name == "nt":
         popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
     else:
@@ -1294,19 +1261,8 @@ def _run_subprocess_streaming(
             popen_kwargs["stdin"] = subprocess.DEVNULL
 
         with raw_stdout_path.open("wb") as out_f, raw_stderr_path.open("wb") as err_f:
-            popen_kwargs["stdout"] = out_f
-            popen_kwargs["stderr"] = err_f
-            proc = subprocess.Popen(cmd, **popen_kwargs)
-            try:
-                wait_timeout = timeout if timeout > 0 else None
-                exit_code = proc.wait(timeout=wait_timeout)
-                return exit_code, False, False, False
-            except subprocess.TimeoutExpired:
-                terminated = _terminate_process_tree(proc)
-                return proc.returncode, True, False, terminated
-            except KeyboardInterrupt:
-                terminated = _terminate_process_tree(proc)
-                return proc.returncode, False, True, terminated
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **popen_kwargs)
+            return stream_monitor.pump(proc, out_f, err_f, timeout, _terminate_process_tree, monitor, cancellation)
     finally:
         if stdin_handle is not None:
             stdin_handle.close()
@@ -1347,7 +1303,7 @@ def run_doctor() -> int:
     custom_dir = config_root / "backends"
     custom_backends = (
         sorted(p.stem for p in custom_dir.glob("*.md") if not p.name.startswith("_"))
-        if custom_dir.is_dir()
+        if os.path.isdir(custom_dir)
         else []
     )
 
@@ -1358,7 +1314,7 @@ def run_doctor() -> int:
         "backends": backends_report,
         "local_overrides": {
             "local_md": str(local_md),
-            "local_md_exists": local_md.is_file(),
+            "local_md_exists": os.path.isfile(local_md),
             "custom_backends_dir": str(custom_dir),
             "custom_backends": custom_backends,
             "note": "Custom backends are documentation-level extensions for the main agent, not executable runner plugins.",
@@ -1367,568 +1323,603 @@ def run_doctor() -> int:
     return 0
 
 
-def run_delegate(args: argparse.Namespace) -> int:
+def env_depth(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    if not re.fullmatch(r"[0-9]+", raw) or len(raw) > 100 or int(raw) < default:
+        raise GuardrailError(f"{name} must be an integer >= {default}.", category="recursion_blocked")
+    return int(raw)
+
+
+def check_depth(args: argparse.Namespace) -> None:
+    depth = env_depth("DELEGATE_AGENT_DEPTH", 0)
+    limit = env_depth("DELEGATE_AGENT_MAX_DEPTH", 1)
+    if depth >= limit and not args.allow_nested:
+        raise GuardrailError("Delegation depth limit reached. Use --allow-nested to explicitly opt into "
+                             "multi-hop orchestration.", category="recursion_blocked")
+
+
+def child_env(run_id: str, backend: str) -> dict[str, str]:
+    return dict(os.environ, DELEGATE_AGENT_DEPTH=str(env_depth("DELEGATE_AGENT_DEPTH", 0) + 1),
+                DELEGATE_AGENT_CALLER_RUN_ID=run_id, DELEGATE_AGENT_BACKEND=backend)
+
+
+def load_spec(args: argparse.Namespace) -> str:
+    if args.spec_file is not None:
+        return read_spec(args.spec_file)
+    if args.spec_text is None and args.action == "review":
+        return ""
+    if args.spec_text is None or not args.spec_text.strip():
+        raise GuardrailError("A non-empty --spec-file or --spec-text is required.", category="invalid_spec")
     try:
-        cwd, add_dirs, validated_sid, receipt, approval_hook_path = enforce_guardrails(args)
-        spec_text = read_spec(args.spec_file)
-        if args.backend == "dsh" and args.dsh_goal:
-            try:
-                dsh_sdk.format_dsh_goal_query(spec_text)
-            except ValueError as exc:
-                raise GuardrailError(str(exc), category="invalid_spec") from exc
-        executable = resolve_binary(args.backend, args.binary)
-    except GuardrailError as exc:
-        _emit_json({
-            "ok": False,
-            "backend": args.backend,
-            "action": args.action,
-            "status": "blocked",
-            "failure_category": exc.category,
-            "error": str(exc),
-        })
-        return 2
+        args.spec_text.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise GuardrailError("Execution Spec is not valid UTF-8.", category="invalid_spec") from exc
+    return args.spec_text
 
-    if not executable and not args.dry_run:
-        _emit_json({
-            "ok": False,
-            "backend": args.backend,
-            "action": args.action,
-            "status": "error",
-            "failure_category": "cli_not_found",
-            "error": (
-                f"CLI executable not found on trusted PATH for backend '{args.backend}': "
-                f"{args.binary or BUILT_IN_BACKENDS[args.backend]}"
-            ),
-        })
-        return 127
 
-    permission_plan = resolve_permission_plan(args, receipt=receipt)
-    run_id = uuid.uuid4().hex[:12]
-    stdout_ext = "jsonl" if args.backend in ("codex", "dsh") else "json"
-    user_dsh_patches = [Path(p).expanduser().resolve() for p in (args.dsh_patch or [])]
-    dsh_allowlist = dsh_sdk.parse_tool_allowlist(args.dsh_approve_tools)
-    effective_hook_timeout = 15 if args.approval_hook_timeout is None else args.approval_hook_timeout
-    eff_effort = args.effort if args.effort is not None else (receipt.get("effort") if receipt else None)
+def scratch_parent(args: argparse.Namespace) -> Path:
+    return Path(args.scratch_dir or tempfile.gettempdir()).expanduser().resolve()
 
-    if args.dry_run:
-        # Zero filesystem side-effects on --dry-run
-        planned_parent = (
-            Path(args.scratch_dir).expanduser().resolve()
-            if args.scratch_dir
-            else Path(tempfile.gettempdir())
-        )
-        planned_dir = planned_parent / f"delegate-{args.backend}-{run_id}"
-        raw_stdout_path = planned_dir / f"{args.backend}-stdout.{stdout_ext}"
-        raw_stderr_path = planned_dir / f"{args.backend}-stderr.log"
-        final_message_path = planned_dir / f"{args.backend}-final.md"
-        receipt_path = planned_dir / f"{args.backend}-receipt.json"
-        planned_runtime_patch = (
-            planned_dir / "dsh-runtime-patch.yml" if (args.backend == "dsh" and add_dirs) else None
-        )
-        display_exec = executable or args.binary or BUILT_IN_BACKENDS[args.backend]
-        cmd, stdin_payload = build_command(
-            args=args,
-            executable=display_exec,
-            cwd=cwd,
-            add_dirs=add_dirs,
-            spec_text=spec_text,
-            final_message_path=final_message_path,
-            permission_plan=permission_plan,
-            validated_session_id=validated_sid,
-            dsh_runtime_patch_path=planned_runtime_patch,
-        )
-        try:
-            validate_argv_for_executable(display_exec, cmd, backend=args.backend, spec_text=spec_text)
-        except GuardrailError as exc:
-            _emit_json({
-                "ok": False,
-                "backend": args.backend,
-                "action": args.action,
-                "status": "blocked",
-                "failure_category": exc.category,
-                "error": str(exc),
-            })
-            return 2
 
-        dry_artifacts: dict[str, Any] = {
-            "scratch_dir": str(planned_dir),
-            "final_message": str(final_message_path),
-            "raw_stdout": str(raw_stdout_path),
-            "raw_stderr": str(raw_stderr_path),
-            "receipt": str(receipt_path),
-            "created": False,
-        }
-        dry_payload: dict[str, Any] = {
-            "ok": True,
-            "dry_run": True,
-            "run_id": run_id,
-            "backend": args.backend,
-            "action": args.action,
-            "cwd": str(cwd),
-            "resolved_binary": executable,
-            "mode": permission_plan["effective_mode"],
-            "requested_mode": permission_plan["requested_mode"],
-            "backend_permission_mode": permission_plan["backend_permission_mode"],
-            "unsafe_full_access": permission_plan["unsafe_full_access"],
-            "sandbox_enforcement": permission_plan["sandbox_enforcement"],
-            "receipt_verified": permission_plan["receipt_verified"],
-            "command": sanitize_cmd_for_preview(args.backend, cmd),
-            "uses_stdin": stdin_payload is not None or args.backend == "dsh",
-            "spec_chars": len(spec_text),
-            "artifacts": dry_artifacts,
-        }
+@dataclass
+class RunPlan:
+    args: argparse.Namespace
+    run_id: str
+    cwd: Path
+    add_dirs: list[Path]
+    session_id: str | None
+    receipt: dict
+    hook: Path | None
+    permissions: dict
+    spec: str
+    executable: str | None
+    cmd: list[str]
+    stdin: str | None
+    artifacts: dict[str, str]
+    model: str | None
+    effort: str | None
+    provider: str | None
+    discovery_fallback: bool = False
+    cancellation: stream_monitor.Cancellation | None = None
+
+    def metadata(self) -> dict:
+        return dict(run_id=self.run_id, backend=self.args.backend, action=self.args.action, cwd=str(self.cwd),
+                    resolved_binary=self.executable, mode=self.permissions["effective_mode"],
+                    **{k: v for k, v in self.permissions.items() if k != "effective_mode"},
+                    ephemeral=self.args.ephemeral, codex_approve_for_me=self.args.codex_approve_for_me,
+                    skip_git_repo_check=self.args.skip_git_repo_check)
+
+    def preview(self) -> dict:
+        args = self.args
+        payload = dict(self.metadata(), ok=True, dry_run=True, timeout=args.timeout,
+                       command=sanitize_cmd_for_preview(args.backend, self.cmd),
+                       uses_stdin=self.stdin is not None or args.backend == "dsh",
+                       spec_chars=len(self.spec), artifacts=dict(self.artifacts, created=False))
         if args.backend == "dsh":
-            dry_artifacts["events_ledger"] = str(planned_dir / "dsh-events.jsonl")
-            dry_artifacts["status_file"] = str(planned_dir / "dsh-status.json")
-            if planned_runtime_patch is not None:
-                dry_artifacts["runtime_patch"] = str(planned_runtime_patch)
-            dry_payload["protocol"] = "sdk-jsonrpc"
-            dry_payload["dsh_config"] = {
-                "provider": args.dsh_provider,
-                "model": args.model,
-                "effort": eff_effort,
-                "patches": [str(p) for p in user_dsh_patches],
-                "runtime_patch_planned": planned_runtime_patch is not None,
-                "approve_tools": sorted(dsh_allowlist),
-                "approval_hook": str(approval_hook_path) if approval_hook_path else None,
-                "approval_hook_timeout": effective_hook_timeout,
-                "stream_stderr": bool(args.stream_stderr),
-                "dsh_goal": bool(args.dsh_goal),
-            }
-        _emit_json(dry_payload)
-        return 0
-
-    assert executable is not None
-    try:
-        if args.scratch_dir:
-            parent_dir = Path(args.scratch_dir).expanduser().resolve()
-            if parent_dir.exists() and not parent_dir.is_dir():
-                raise OSError(f"--scratch-dir exists and is not a directory: {parent_dir}")
-            parent_dir.mkdir(parents=True, exist_ok=True)
-            scratch_dir = Path(
-                tempfile.mkdtemp(prefix=f"{args.backend}-{run_id}-", dir=str(parent_dir))
+            payload["protocol"] = "sdk-jsonrpc"
+            payload["dsh_config"] = dict(
+                provider=self.provider, model=self.model, effort=self.effort,
+                patches=[str(Path(p).expanduser().resolve()) for p in args.dsh_patch],
+                runtime_patch_planned="runtime_patch" in self.artifacts,
+                approve_tools=sorted(dsh_sdk.parse_tool_allowlist(args.dsh_approve_tools)),
+                approval_hook=str(self.hook) if self.hook else None,
+                approval_hook_timeout=args.approval_hook_timeout or 15,
+                stream_stderr=args.stream_progress, dsh_goal=args.dsh_goal,
             )
-        else:
-            scratch_dir = Path(tempfile.mkdtemp(prefix=f"delegate-{args.backend}-{run_id}-"))
-    except OSError as exc:
-        _emit_json({
-            "ok": False,
-            "run_id": run_id,
-            "backend": args.backend,
-            "action": args.action,
-            "status": "error",
-            "failure_category": "artifact_io_error",
-            "error": f"Failed to create isolated scratch directory: {exc}",
-        })
-        return 1
+        return payload
 
-    raw_stdout_path = scratch_dir / f"{args.backend}-stdout.{stdout_ext}"
-    raw_stderr_path = scratch_dir / f"{args.backend}-stderr.log"
-    final_message_path = scratch_dir / f"{args.backend}-final.md"
-    receipt_path = scratch_dir / f"{args.backend}-receipt.json"
-    dsh_events_ledger_path = scratch_dir / "dsh-events.jsonl"
-    dsh_status_path = scratch_dir / "dsh-status.json"
-    dsh_runtime_patch_path: Path | None = None
-    if args.backend == "dsh" and add_dirs:
+
+def prepare_run(args: argparse.Namespace, job_dir: Path | None = None) -> RunPlan:
+    """Freeze the exact validated command and paths before creating any artifacts."""
+    check_depth(args)
+    cwd, add_dirs, sid, prior, hook = enforce_guardrails(args)
+    spec = load_spec(args)
+    if args.dsh_goal:
         try:
-            dsh_runtime_patch_path = dsh_sdk.write_runtime_patch_file(
-                scratch_dir / "dsh-runtime-patch.yml",
-                backend_permission_mode=permission_plan["backend_permission_mode"],
-                cwd=cwd,
-                add_dirs=add_dirs,
-            )
-        except OSError as exc:
-            _emit_json({
-                "ok": False,
-                "run_id": run_id,
-                "backend": args.backend,
-                "action": args.action,
-                "status": "error",
-                "failure_category": "artifact_io_error",
-                "error": f"Failed to write DSH runtime patch overlay: {exc}",
-            })
-            return 1
+            dsh_sdk.format_dsh_goal_query(spec)
+        except ValueError as exc:
+            raise GuardrailError(str(exc), category="invalid_spec") from exc
+    backend = args.backend
+    executable = resolve_binary(backend, args.binary)
+    if not executable and not args.dry_run:
+        raise GuardrailError(f"CLI executable not found on trusted PATH: {args.binary or BUILT_IN_BACKENDS[backend]}",
+                             category="cli_not_found")
+    permissions = resolve_permission_plan(args, receipt=prior)
+    run_id = uuid.uuid4().hex[:12]
+    root = job_dir or scratch_parent(args) / f"delegate-{backend}-{run_id}-{uuid.uuid4().hex[:8]}"
+    prefix = "" if job_dir else f"{backend}-"
+    ext = "json" if backend == "antigravity" else "jsonl"
+    artifacts = dict(scratch_dir=str(root), final_message=str(root / f"{prefix}final.md"),
+                     raw_stdout=str(root / f"{backend}-stdout.{ext}"), raw_stderr=str(root / f"{backend}-stderr.log"),
+                     receipt=str(root / f"{prefix}receipt.json"), status_file=str(root / f"{prefix}status.json"))
+    patch = None
+    if backend == "dsh":
+        artifacts["events_ledger"] = str(root / "dsh-events.jsonl")
+        if add_dirs:
+            patch = root / "dsh-runtime-patch.yml"
+            artifacts["runtime_patch"] = str(patch)
+    binary = executable or args.binary or BUILT_IN_BACKENDS[backend]
+    cmd, stdin = build_command(args=args, executable=binary, cwd=cwd, add_dirs=add_dirs,
+                               spec_text=spec, final_message_path=Path(artifacts["final_message"]),
+                               permission_plan=permissions, validated_session_id=sid, dsh_runtime_patch_path=patch)
+    if any("\x00" in arg for arg in cmd):
+        raise GuardrailError("Command arguments must not contain NUL.")
+    validate_argv_for_executable(binary, cmd, backend=backend, spec_text=spec)
+    prior = prior or {}
+    return RunPlan(args, run_id, cwd, add_dirs, sid, prior, hook, permissions, spec, executable, cmd, stdin,
+                   artifacts, args.model or prior.get("model"), args.effort or prior.get("effort"),
+                   args.dsh_provider or prior.get("dsh_provider"))
 
-    def _cleanup_runtime_patch() -> None:
-        if dsh_runtime_patch_path is not None and dsh_runtime_patch_path.exists():
+
+def resolve_dsh_config(plan: RunPlan) -> None:
+    """Run read-only DSH discovery after static preflight, before any model calls."""
+    if plan.args.backend != "dsh":
+        return
+    plan.provider = (plan.provider or "").strip()
+    plan.model = (plan.model or "").strip()
+    if not plan.provider or not plan.model:
+        provider, model, plan.discovery_fallback = dsh_sdk.discover_default_model_config_detailed(
+            plan.executable, cwd=plan.cwd, patches=[Path(p).expanduser().resolve() for p in plan.args.dsh_patch],
+            env=child_env(plan.run_id, "dsh"),
+        )
+        plan.provider = plan.provider or provider
+        plan.model = plan.model or model
+    if is_high_cost_tier(plan.model, plan.effort) and not plan.args.confirm_high_tier:
+        raise GuardrailError("Resolved high-consumption DSH tier requires --confirm-high-tier.")
+
+
+def run_dsh(plan: RunPlan, monitor: stream_monitor.Heartbeat) -> dict:
+    args, paths = plan.args, plan.artifacts
+    patch = Path(paths["runtime_patch"]) if "runtime_patch" in paths else None
+    if patch:
+        dsh_sdk.write_runtime_patch_file(patch, backend_permission_mode=plan.permissions["backend_permission_mode"],
+                                        cwd=plan.cwd, add_dirs=plan.add_dirs)
+    return dsh_sdk.run_dsh_sdk_session(
+        cmd=plan.cmd, cwd=plan.cwd, run_id=plan.run_id, action=args.action, spec_text=plan.spec,
+        backend_permission_mode=plan.permissions["backend_permission_mode"],
+        requested_mode=plan.permissions["effective_mode"], provider=plan.provider, model=plan.model,
+        effort=plan.effort, session_id=plan.session_id, allowlist=dsh_sdk.parse_tool_allowlist(args.dsh_approve_tools),
+        approval_hook=plan.hook, approval_hook_timeout=args.approval_hook_timeout or 15,
+        raw_stdout_path=Path(paths["raw_stdout"]), raw_stderr_path=Path(paths["raw_stderr"]),
+        events_ledger_path=Path(paths["events_ledger"]), status_path=Path(paths["status_file"]),
+        final_message_path=Path(paths["final_message"]), timeout=args.timeout,
+        stream_stderr=args.stream_progress, dsh_goal=args.dsh_goal, terminate_tree_fn=_terminate_process_tree,
+        env=child_env(plan.run_id, "dsh"), cancellation=plan.cancellation,
+        on_start=lambda pid, sid: monitor.publish("running", pid=pid, session_id=sid),
+    )
+
+
+def run_stream(plan: RunPlan, monitor: stream_monitor.Heartbeat) -> dict:
+    args, paths = plan.args, plan.artifacts
+    out, err = Path(paths["raw_stdout"]), Path(paths["raw_stderr"])
+    code, timeout, cancelled, terminated = _run_subprocess_streaming(
+        plan.cmd, cwd=plan.cwd, stdin_payload=plan.stdin, raw_stdout_path=out, raw_stderr_path=err,
+        timeout=args.timeout, env=child_env(plan.run_id, args.backend), monitor=monitor,
+        cancellation=plan.cancellation,
+    )
+    stderr = ""
+    if err.is_file():
+        with err.open("rb") as diagnostics:
+            diagnostics.seek(max(0, err.stat().st_size - stream_monitor.MAX_PARSE_LINE_BYTES))
+            stderr = diagnostics.read(stream_monitor.MAX_PARSE_LINE_BYTES).decode("utf-8", errors="replace")
+    activity = monitor.activity
+    # Replay the raw stream after interruption, including any complete unterminated record.
+    if args.backend != "antigravity" and out.is_file() and (
+        timeout or cancelled or code != 0 or not activity.fields["event_count"]
+    ):
+        activity = monitor.activity = stream_monitor.Activity(args.backend)
+        with out.open("rb") as log:
+            for line in stream_monitor.records(iter(lambda: log.read(65536), b"")):
+                activity.line(line)
+    stdout = ""
+    # Legacy single-object envelopes may span lines. Never parse a clipped envelope.
+    if out.is_file() and (args.backend == "antigravity" or (args.backend == "claude" and not activity.result_seen)):
+        with out.open("rb") as log:
+            raw = log.read(stream_monitor.MAX_PARSE_LINE_BYTES + 1)
+        if len(raw) <= stream_monitor.MAX_PARSE_LINE_BYTES:
+            stdout = raw.decode("utf-8", errors="replace")
+    parsed = parse_backend_output(backend=args.backend, stdout=stdout, stderr=stderr,
+                                  final_message_path=Path(paths["final_message"]), exit_code=code, activity=activity,
+                                  require_structured=bool(args.output_schema))
+    return dict(parsed, exit_code=code, timed_out=timeout, cancelled=cancelled, tree_terminated=terminated,
+                stderr_text=stderr)
+
+
+def summarize_run(plan: RunPlan, result: dict, monitor: stream_monitor.Heartbeat) -> tuple[dict, int]:
+    args = plan.args
+    code, timed_out, cancelled = result["exit_code"], result["timed_out"], result["cancelled"]
+    warnings = result.get("approval_warnings", []) + extract_soft_denied_warnings(result["stderr_text"])
+    warnings = list(dict.fromkeys(_truncate_text(w, MAX_WARNING_LINE_CHARS) for w in warnings))
+    failure = classify_failure(
+        exit_code=code, timed_out=timed_out, cancelled=cancelled, stderr=result["stderr_text"],
+        error_text=result["error_text"], soft_denied=warnings, structured_error=result["structured_error"],
+        protocol_error=result["protocol_error"],
+    )
+    status = "completed_with_warnings" if warnings else "success"
+    if failure:
+        status = "timeout" if timed_out else "cancelled" if cancelled else "error"
+    sid = result["session_id"]
+    if sid is not None:
+        try:
+            sid = validate_session_id(args.backend, sid)
+        except GuardrailError:
+            sid = None
+    if args.action == "fork" or args.fork_session:
+        if sid == plan.session_id:
+            sid = None
+    elif args.action == "resume" and not result["session_id"]:
+        sid = plan.session_id
+    preview, truncated = truncate_preview(result["final_message"], args.preview_chars)
+    fields = monitor.activity.fields
+    fields.update(session_id=sid, event_count=result.get("event_count", fields["event_count"]))
+    if not fields["last_agent_message"]:
+        fields["last_agent_message"] = result["final_message"][:500]
+    summary = dict(
+        plan.metadata(), ok=failure is None, status=status, failure_category=failure, exit_code=code,
+        process_tree_terminated=result["tree_terminated"] if timed_out or cancelled else None,
+        session_id=sid, resumable=bool(sid and not args.ephemeral), soft_denied_warnings=warnings,
+        error=_truncate_text(result["error_text"], MAX_ERROR_TEXT_CHARS) if result["error_text"] else None,
+        usage=result["usage"], final_message_preview=preview, final_message_truncated=truncated,
+        activity_summary={k: fields[k] for k in ("event_count", "command_count", "files_changed", "files_changed_count")},
+        artifacts=plan.artifacts,
+    )
+    if result["protocol_error"]:
+        summary["protocol_error"] = True
+    if "capture_warning" in monitor.data:
+        summary["capture_warning"] = monitor.data["capture_warning"]
+    receipt = {k: summary[k] for k in (
+        "run_id", "backend", "action", "session_id", "cwd", "requested_mode", "backend_permission_mode",
+        "unsafe_full_access", "sandbox_enforcement", "skip_git_repo_check", "ephemeral", "resumable", "codex_approve_for_me"
+    )}
+    if args.backend == "claude":
+        receipt["fallback_model"] = args.fallback_model
+    high = is_high_cost_tier(plan.model, plan.effort) or any(
+        is_high_cost_tier(name, None) for name in (args.fallback_model or "").split(",")
+    )
+    receipt.update(schema_version=1, model=plan.model, effort=plan.effort,
+                   high_cost_tier=high or bool(plan.receipt.get("high_cost_tier")))
+    if args.backend == "dsh":
+        receipt.update(protocol="sdk-jsonrpc", dsh_provider=plan.provider, dsh_goal=args.dsh_goal,
+                       dsh_patches=[str(Path(p).expanduser().resolve()) for p in args.dsh_patch],
+                       dsh_approve_tools=sorted(dsh_sdk.parse_tool_allowlist(args.dsh_approve_tools)),
+                       approval_hook=str(plan.hook) if plan.hook else None)
+        summary.update(protocol="sdk-jsonrpc", provider=plan.provider, model=plan.model,
+                       model_discovery_fallback=plan.discovery_fallback, approvals=result["approvals"],
+                       approvals_summary=result["approvals_summary"], event_count=result["event_count"],
+                       dsh_goal=args.dsh_goal)
+    try:
+        stream_monitor.atomic_json(Path(plan.artifacts["receipt"]), receipt)
+    except OSError as exc:
+        if timed_out or cancelled:
+            summary["receipt_error"] = str(exc)
+            return summary, 124 if timed_out else 130
+        summary.update(ok=False, status="error", failure_category="artifact_io_error",
+                       error=f"Failed to write session receipt: {exc}")
+        return summary, 1
+    if not failure:
+        return summary, 0
+    if timed_out or cancelled:
+        return summary, 124 if timed_out else 130
+    return summary, code if code and code > 0 else 1
+
+
+def execute_run(plan: RunPlan) -> tuple[dict, int]:
+    args = plan.args
+    started = time.monotonic()
+    monitor = None
+    category = "artifact_io_error"
+    try:
+        Path(plan.artifacts["scratch_dir"]).mkdir(mode=0o700, parents=True, exist_ok=False)
+        monitor = stream_monitor.Heartbeat(plan.run_id, args.backend, args.action, plan.cwd,
+                                           plan.artifacts, args.stream_progress and args.backend != "dsh")
+        category = "spawn_error"
+        if args.backend == "dsh":
+            result = run_dsh(plan, monitor)
+            heartbeat = result.get("heartbeat", {})
+            monitor.data.update(heartbeat)
+            monitor.activity.fields["last_event_type"] = heartbeat.get("last_event_type")
+            monitor.activity.fields["turn_count"] = heartbeat.get("turn", 0)
+        else:
+            result = run_stream(plan, monitor)
+        category = "artifact_io_error"
+        summary, code = summarize_run(plan, result, monitor)
+    except OSError as exc:
+        if monitor and monitor.data["state"] == "running":
+            category = "artifact_io_error"
+        if args.backend == "dsh" and "runtime_patch" in plan.artifacts and monitor:
             try:
-                dsh_runtime_patch_path.unlink()
+                Path(plan.artifacts["runtime_patch"]).unlink(missing_ok=True)
             except OSError:
                 pass
+        summary = dict(plan.metadata(), ok=False, status="error", failure_category=category,
+                       session_id=None, resumable=False, error=str(exc), artifacts=plan.artifacts)
+        code = 1
+    summary["duration_sec"] = round(time.monotonic() - started, 2)
+    if monitor:
+        monitor.publish("completed" if summary["ok"] else summary["status"])
+    return summary, code
 
-    cmd, stdin_payload = build_command(
-        args=args,
-        executable=executable,
-        cwd=cwd,
-        add_dirs=add_dirs,
-        spec_text=spec_text,
-        final_message_path=final_message_path,
-        permission_plan=permission_plan,
-        validated_session_id=validated_sid,
-        dsh_runtime_patch_path=dsh_runtime_patch_path,
-    )
-    try:
-        validate_argv_for_executable(executable, cmd, backend=args.backend, spec_text=spec_text)
-    except GuardrailError as exc:
-        _cleanup_runtime_patch()
-        _emit_json({
-            "ok": False,
-            "run_id": run_id,
-            "backend": args.backend,
-            "action": args.action,
-            "status": "blocked",
-            "failure_category": exc.category,
-            "error": str(exc),
-        })
-        return 2
 
-    started = time.monotonic()
-    dsh_result: dict[str, Any] | None = None
-    dsh_provider_used: str | None = None
-    dsh_model_used: str | None = None
-    dsh_discovery_fallback = False
+JOB_FLAGS = {
+    "confirm_high_tier", "unsafe_full_access", "confirm_unsafe", "skip_git_repo_check",
+    "ephemeral", "codex_approve_for_me", "uncommitted", "fork_session", "claude_restricted", "dsh_goal",
+}
+JOB_STRINGS = {
+    "backend", "cwd", "mode", "spec_file", "spec_text", "session_id", "receipt", "model", "effort",
+    "output_schema", "base", "commit", "title", "tools", "allowed_tools", "disallowed_tools",
+    "fallback_model", "dsh_provider", "dsh_approve_tools", "approval_hook", "binary",
+}
 
-    if args.backend == "dsh":
-        rec_provider = receipt.get("dsh_provider") if receipt else None
-        rec_model = receipt.get("model") if receipt else None
-        dsh_provider_used = args.dsh_provider.strip() if args.dsh_provider else (
-            rec_provider.strip() if isinstance(rec_provider, str) and rec_provider.strip() else None
-        )
-        dsh_model_used = args.model.strip() if args.model else (
-            rec_model.strip() if isinstance(rec_model, str) and rec_model.strip() else None
-        )
-        if not dsh_provider_used or not dsh_model_used:
-            disc_provider, disc_model, used_fallback = dsh_sdk.discover_default_model_config_detailed(
-                executable,
-                cwd=cwd,
-                patches=user_dsh_patches,
-            )
-            dsh_provider_used = dsh_provider_used or disc_provider
-            dsh_model_used = dsh_model_used or disc_model
-            dsh_discovery_fallback = used_fallback
 
-        # P1-4: Re-enforce high-cost tier gate on the final resolved/discovered DSH model & effort
-        if is_high_cost_tier(dsh_model_used, eff_effort) and not args.confirm_high_tier:
-            _cleanup_runtime_patch()
-            _emit_json({
-                "ok": False,
-                "run_id": run_id,
-                "backend": args.backend,
-                "action": args.action,
-                "status": "blocked",
-                "failure_category": "guardrail_blocked",
-                "error": (
-                    f"Resolved DSH model/effort ({dsh_model_used!r} / {eff_effort!r}) hits a high-consumption "
-                    "tier (xhigh/max/ultra) and requires explicit user confirmation with --confirm-high-tier."
-                ),
-            })
-            return 2
-
-        try:
-            dsh_result = dsh_sdk.run_dsh_sdk_session(
-                cmd=cmd,
-                cwd=cwd,
-                run_id=run_id,
-                action=args.action,
-                spec_text=spec_text,
-                backend_permission_mode=permission_plan["backend_permission_mode"],
-                requested_mode=permission_plan["effective_mode"],
-                provider=dsh_provider_used,
-                model=dsh_model_used,
-                effort=eff_effort,
-                session_id=validated_sid,
-                allowlist=dsh_allowlist,
-                approval_hook=approval_hook_path,
-                approval_hook_timeout=effective_hook_timeout,
-                raw_stdout_path=raw_stdout_path,
-                raw_stderr_path=raw_stderr_path,
-                events_ledger_path=dsh_events_ledger_path,
-                status_path=dsh_status_path,
-                final_message_path=final_message_path,
-                timeout=args.timeout,
-                stream_stderr=bool(args.stream_stderr),
-                dsh_goal=bool(args.dsh_goal),
-                terminate_tree_fn=_terminate_process_tree,
-            )
-        except OSError as exc:
-            _cleanup_runtime_patch()
-            _emit_json({
-                "ok": False,
-                "run_id": run_id,
-                "backend": args.backend,
-                "action": args.action,
-                "status": "error",
-                "failure_category": "spawn_error",
-                "resolved_binary": executable,
-                "error": f"Failed to start DSH SDK process: {exc}",
-                "artifacts": {
-                    "scratch_dir": str(scratch_dir),
-                    "final_message": str(final_message_path),
-                    "raw_stdout": str(raw_stdout_path),
-                    "raw_stderr": str(raw_stderr_path),
-                    "events_ledger": str(dsh_events_ledger_path),
-                    "status_file": str(dsh_status_path),
-                },
-            })
-            return 1
-
-        duration_sec = round(time.monotonic() - started, 2)
-        exit_code = dsh_result["exit_code"]
-        timed_out = dsh_result["timed_out"]
-        cancelled = dsh_result["cancelled"]
-        tree_terminated = dsh_result["tree_terminated"]
-        stderr_text = dsh_result["stderr_text"]
-        parsed = {
-            "session_id": dsh_result["session_id"],
-            "final_message": dsh_result["final_message"],
-            "structured_error": dsh_result["structured_error"],
-            "protocol_error": dsh_result["protocol_error"],
-            "error_text": _truncate_text(dsh_result["error_text"], MAX_ERROR_TEXT_CHARS)
-            if dsh_result["error_text"]
-            else None,
-            "usage": dsh_result["usage"],
-        }
-        stderr_soft = extract_soft_denied_warnings(stderr_text)
-        soft_denied: list[str] = []
-        seen_warn: set[str] = set()
-        for w in list(dsh_result["approval_warnings"]) + stderr_soft:
-            clipped = _truncate_text(w, MAX_WARNING_LINE_CHARS)
-            if clipped not in seen_warn:
-                seen_warn.add(clipped)
-                soft_denied.append(clipped)
-    else:
-        try:
-            exit_code, timed_out, cancelled, tree_terminated = _run_subprocess_streaming(
-                cmd,
-                cwd=cwd,
-                stdin_payload=stdin_payload,
-                raw_stdout_path=raw_stdout_path,
-                raw_stderr_path=raw_stderr_path,
-                timeout=args.timeout,
-            )
-        except OSError as exc:
-            _emit_json({
-                "ok": False,
-                "run_id": run_id,
-                "backend": args.backend,
-                "action": args.action,
-                "status": "error",
-                "failure_category": "spawn_error",
-                "resolved_binary": executable,
-                "error": f"Failed to start backend process: {exc}",
-                "artifacts": {
-                    "scratch_dir": str(scratch_dir),
-                    "final_message": str(final_message_path),
-                    "raw_stdout": str(raw_stdout_path),
-                    "raw_stderr": str(raw_stderr_path),
-                },
-            })
-            return 1
-
-        duration_sec = round(time.monotonic() - started, 2)
-        try:
-            stdout_text = (
-                raw_stdout_path.read_text(encoding="utf-8", errors="replace")
-                if raw_stdout_path.is_file()
-                else ""
-            )
-            stderr_text = (
-                raw_stderr_path.read_text(encoding="utf-8", errors="replace")
-                if raw_stderr_path.is_file()
-                else ""
-            )
-            parsed = parse_backend_output(
-                backend=args.backend,
-                stdout=stdout_text,
-                stderr=stderr_text,
-                final_message_path=final_message_path,
-                exit_code=exit_code,
-            )
-        except OSError as exc:
-            _emit_json({
-                "ok": False,
-                "run_id": run_id,
-                "backend": args.backend,
-                "action": args.action,
-                "status": "error",
-                "failure_category": "artifact_io_error",
-                "exit_code": exit_code,
-                "duration_sec": duration_sec,
-                "error": f"Failed to read/write run artifacts: {exc}",
-            })
-            return 1
-
-        soft_denied = extract_soft_denied_warnings(stderr_text)
-    failure_category = classify_failure(
-        exit_code=exit_code,
-        timed_out=timed_out,
-        cancelled=cancelled,
-        stderr=stderr_text,
-        error_text=parsed["error_text"],
-        soft_denied=soft_denied,
-        structured_error=parsed["structured_error"],
-        protocol_error=parsed["protocol_error"],
-    )
-
-    ok = failure_category is None
-    if not ok:
-        if timed_out:
-            status = "timeout"
-        elif cancelled:
-            status = "cancelled"
+def job_arguments(job: dict) -> list[str]:
+    action = job.get("action", "run")
+    if action not in ("run", "resume", "fork", "review"):
+        raise GuardrailError("Invalid batch action.")
+    argv = [action]
+    for key, value in job.items():
+        if key in ("id", "action"):
+            continue
+        flag = "--" + key.replace("_", "-")
+        if key in JOB_FLAGS:
+            if type(value) is not bool:
+                raise GuardrailError(f"{key} must be a boolean.")
+            if value:
+                argv.append(flag)
+            continue
+        if key == "worktree" and type(value) is bool:
+            if value:
+                argv.append(flag)
+            continue
+        if key in ("add_dir", "image", "dsh_patch"):
+            values = value if isinstance(value, list) else [value]
+            if not all(isinstance(v, str) for v in values):
+                raise GuardrailError(f"{key} requires paths.")
+            argv.extend(f"{flag}={v}" for v in values)
+            continue
+        if key in ("approval_hook_timeout", "timeout", "preview_chars"):
+            if type(value) is not int:
+                raise GuardrailError(f"{key} requires an integer.")
+        elif key == "max_budget_usd":
+            if type(value) not in (int, float):
+                raise GuardrailError("max_budget_usd requires a number.")
+        elif key in JOB_STRINGS or key == "worktree":
+            if not isinstance(value, str):
+                raise GuardrailError(f"{key} requires a string.")
         else:
-            status = "error"
-    elif soft_denied:
-        status = "completed_with_warnings"
-    else:
-        status = "success"
+            raise GuardrailError(f"Unknown batch job key: {key}")
+        # Keep a value beginning with '-' in its own option, even for untrusted manifests.
+        argv.append(f"{flag}={value}")
+    return argv
 
-    preview, truncated = truncate_preview(parsed["final_message"], args.preview_chars)
-    if args.action == "resume" and args.fork_session:
-        # Never fall back to the original session ID when --fork-session was requested
-        session_id = parsed["session_id"]
-    else:
-        session_id = parsed["session_id"] or (validated_sid if args.action == "resume" else None)
 
-    eff_model = (
-        dsh_model_used
-        if args.backend == "dsh"
-        else (args.model if args.model is not None else (receipt.get("model") if receipt else None))
-    )
-    eff_high_tier = is_high_cost_tier(eff_model, eff_effort) or bool(
-        receipt and receipt.get("high_cost_tier") and args.model is None and args.effort is None
-    )
-    receipt_payload: dict[str, Any] = {
-        "schema_version": 1,
-        "run_id": run_id,
-        "backend": args.backend,
-        "action": args.action,
-        "session_id": session_id,
-        "cwd": str(cwd),
-        "requested_mode": permission_plan["requested_mode"],
-        "backend_permission_mode": permission_plan["backend_permission_mode"],
-        "unsafe_full_access": permission_plan["unsafe_full_access"],
-        "sandbox_enforcement": permission_plan["sandbox_enforcement"],
-        "model": eff_model,
-        "effort": eff_effort,
-        "high_cost_tier": eff_high_tier,
-    }
-    if args.backend == "dsh":
-        receipt_payload["protocol"] = "sdk-jsonrpc"
-        receipt_payload["dsh_provider"] = dsh_provider_used
-        receipt_payload["dsh_patches"] = [str(p) for p in user_dsh_patches]
-        receipt_payload["dsh_approve_tools"] = sorted(dsh_allowlist)
-        receipt_payload["approval_hook"] = str(approval_hook_path) if approval_hook_path else None
-        receipt_payload["dsh_goal"] = bool(args.dsh_goal)
+def check_write_conflicts(plans: dict[str, RunPlan]) -> None:
+    roots: list[tuple[str, Path]] = []
+    named: dict[tuple[Path, str], str] = {}
+
+    def conflict(first, second):
+        raise GuardrailError(f"Jobs {first} and {second} share writable paths or a named worktree. "
+                             "Use disjoint roots or --allow-shared-write-cwd.",
+                             category="concurrent_write_conflict")
+
+    for name, plan in plans.items():
+        worktree = plan.args.worktree
+        if worktree:
+            key = (plan.cwd, os.path.normcase(worktree))
+            if key in named:
+                conflict(named[key], name)
+            named[key] = name
+        if plan.permissions["effective_mode"] == "read-only":
+            continue
+        writable = list(plan.add_dirs)
+        if worktree is None:
+            writable.append(plan.cwd)
+        for path in writable:
+            for other, directory in roots:
+                if path.is_relative_to(directory) or directory.is_relative_to(path):
+                    conflict(other, name)
+        roots.extend((name, path) for path in writable)
+
+
+def prepare_batch(args, parser, root: Path) -> tuple[int, dict[str, RunPlan]]:
+    raw = sys.stdin.read() if args.manifest == "-" else Path(args.manifest).expanduser().read_text(encoding="utf-8-sig")
+    manifest = json.loads(raw.lstrip("\ufeff"))
+    if isinstance(manifest, list):
+        manifest = {"jobs": manifest}
+    if not isinstance(manifest, dict) or manifest.keys() - {"jobs", "max_concurrency"}:
+        raise GuardrailError("Expected an array or an object with jobs and optional max_concurrency.")
+    jobs = manifest.get("jobs")
+    if not isinstance(jobs, list) or not jobs:
+        raise GuardrailError("A batch requires a non-empty jobs array.")
+    concurrency = args.max_concurrency if args.max_concurrency is not None else manifest.get("max_concurrency", 3)
+    if type(concurrency) is not int or concurrency < 1:
+        raise GuardrailError("max_concurrency must be a positive integer.")
+    plans = {}
+    seen = {"batch-status.json"}
+    for index, job in enumerate(jobs, 1):
+        if not isinstance(job, dict):
+            raise GuardrailError(f"Job {index} must be an object.")
+        name = job.get("id", f"job-{index}")
+        if (not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}", name)
+                or name.endswith(".") or name.lower() in seen
+                or re.fullmatch(r"con|prn|aux|nul|com[0-9]|lpt[0-9]", name.lower().split(".")[0])):
+            raise GuardrailError(f"Job {index} requires a unique, portable directory slug.")
+        seen.add(name.lower())
+        try:
+            if not args.allow_manifest_overrides and job.keys() & {"binary", "approval_hook", "dsh_patch"}:
+                raise GuardrailError("Binary, hook and patch overrides require batch --allow-manifest-overrides.")
+            child = parser.parse_args(job_arguments(job))
+            # Manifest fields describe the job. Only the caller can authorize it.
+            child.confirm_unsafe = args.confirm_unsafe
+            child.confirm_high_tier = args.confirm_high_tier
+            child.dry_run, child.stream_progress = args.dry_run, args.stream_progress
+            child.allow_nested = args.allow_nested
+            plans[name] = prepare_run(child, root / name)
+        except GuardrailError as exc:
+            raise GuardrailError(f"Job {name}: {exc}", category=exc.category) from exc
+
+    if not args.allow_shared_write_cwd:
+        check_write_conflicts(plans)
+    if not args.dry_run:
+        for plan in plans.values():
+            resolve_dsh_config(plan)
+    return concurrency, plans
+
+
+def run_batch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> tuple[dict, int]:
+    start = time.monotonic()
+    batch_id = uuid.uuid4().hex[:12]
+    root = scratch_parent(args) / f"delegate-batch-{batch_id}-{uuid.uuid4().hex[:8]}"
+    concurrency, plans = prepare_batch(args, parser, root)
+    artifacts = dict(scratch_dir=str(root), status_file=str(root / "batch-status.json"))
+    payload = dict(batch_id=batch_id, total=len(plans), max_concurrency=concurrency, artifacts=artifacts)
+    if args.dry_run:
+        jobs = [dict(id=name, **plan.preview()) for name, plan in plans.items()]
+        return dict(payload, ok=True, dry_run=True, jobs=jobs), 0
     try:
-        receipt_path.write_text(
-            json.dumps(receipt_payload, indent=2, ensure_ascii=False) + "\n",
-            encoding="utf-8",
-        )
+        root.mkdir(mode=0o700, parents=True, exist_ok=False)
     except OSError as exc:
-        _emit_json({
-            "ok": False,
-            "run_id": run_id,
-            "backend": args.backend,
-            "action": args.action,
-            "status": "error",
-            "failure_category": "artifact_io_error",
-            "exit_code": exit_code,
-            "duration_sec": duration_sec,
-            "error": f"Failed to write session receipt: {exc}",
-        })
-        return 1
+        return dict(payload, ok=False, status="error", failure_category="artifact_io_error", error=str(exc)), 1
 
-    artifacts_payload: dict[str, Any] = {
-        "scratch_dir": str(scratch_dir),
-        "final_message": str(final_message_path),
-        "raw_stdout": str(raw_stdout_path),
-        "raw_stderr": str(raw_stderr_path),
-        "receipt": str(receipt_path),
-    }
-    if args.backend == "dsh":
-        artifacts_payload["events_ledger"] = str(dsh_events_ledger_path)
-        artifacts_payload["status_file"] = str(dsh_status_path)
-        if dsh_runtime_patch_path is not None:
-            artifacts_payload["runtime_patch"] = str(dsh_runtime_patch_path)
+    jobs = [dict(id=name, backend=plan.args.backend, action=plan.args.action, run_id=plan.run_id,
+                 ok=False, status="queued", session_id=None, duration_sec=0, resumable=False, artifacts={},
+                 final_message_preview="") for name, plan in plans.items()]
+    monitor = stream_monitor.Heartbeat(batch_id, "batch", "batch", Path.cwd(), artifacts)
+    payload.update(jobs=jobs, succeeded=0, failed=0, skipped=0)
+    stop = threading.Event()
+    cancellation = stream_monitor.Cancellation(_terminate_process_tree)
 
-    summary: dict[str, Any] = {
-        "ok": ok,
-        "run_id": run_id,
-        "backend": args.backend,
-        "action": args.action,
-        "status": status,
-        "failure_category": failure_category,
-        "exit_code": exit_code,
-        "process_tree_terminated": tree_terminated if (timed_out or cancelled) else None,
-        "session_id": session_id,
-        "cwd": str(cwd),
-        "resolved_binary": executable,
-        "mode": permission_plan["effective_mode"],
-        "requested_mode": permission_plan["requested_mode"],
-        "backend_permission_mode": permission_plan["backend_permission_mode"],
-        "unsafe_full_access": permission_plan["unsafe_full_access"],
-        "sandbox_enforcement": permission_plan["sandbox_enforcement"],
-        "receipt_verified": permission_plan["receipt_verified"],
-        "duration_sec": duration_sec,
-        "soft_denied_warnings": soft_denied,
-        "error": parsed["error_text"],
-        "usage": parsed["usage"],
-        "final_message_preview": preview,
-        "final_message_truncated": truncated,
-        "artifacts": artifacts_payload,
-    }
-    if args.backend == "dsh" and dsh_result is not None:
-        summary["protocol"] = "sdk-jsonrpc"
-        summary["provider"] = dsh_provider_used
-        summary["model"] = dsh_model_used
-        summary["model_discovery_fallback"] = dsh_discovery_fallback
-        summary["approvals"] = dsh_result["approvals"]
-        summary["approvals_summary"] = dsh_result["approvals_summary"]
-        summary["event_count"] = dsh_result["event_count"]
-        summary["dsh_goal"] = bool(args.dsh_goal)
-    _emit_json(summary)
-    if ok:
-        return 0
-    if timed_out:
-        return 124
-    if cancelled:
-        return 130
-    return exit_code if exit_code and exit_code > 0 else 1
+    def worker(plan):
+        # A failure can occur while the main thread is writing the batch snapshot.
+        if stop.is_set():
+            return {"status": "skipped"}
+        try:
+            plan.cancellation = cancellation
+            summary, _ = execute_run(plan)
+        except Exception as exc:
+            summary = dict(ok=False, status="error", error=str(exc), failure_category="execution_error")
+        if args.fail_fast and not summary["ok"]:
+            stop.set()
+        return summary
+
+    pending = {}
+    next_index = 0
+    changed = True
+
+    def collect(future):
+        job = pending[future]
+        if future.cancelled():
+            job.update(status="skipped", artifacts={})
+        else:
+            summary = future.result()
+            for key in (*job.keys(), "failure_category", "error", "receipt_error", "capture_warning"):
+                if key in summary:
+                    job[key] = summary[key]
+            if job["status"] == "skipped":
+                job["artifacts"] = {}
+        del pending[future]
+
+    def counts():
+        payload.update(succeeded=sum(j["ok"] for j in jobs),
+                       skipped=sum(j["status"] == "skipped" for j in jobs),
+                       failed=sum(j["status"] in ("error", "cancelled", "timeout") for j in jobs))
+
+    pool = ThreadPoolExecutor(max_workers=concurrency)
+    try:
+        while pending or next_index < len(jobs):
+            while next_index < len(jobs) and len(pending) < concurrency:
+                job = jobs[next_index]
+                next_index += 1
+                if stop.is_set():
+                    job["status"] = "skipped"
+                    continue
+                plan = plans[job["id"]]
+                job.update(status="running", artifacts=plan.artifacts)
+                pending[pool.submit(worker, plan)] = job
+            counts()
+            monitor.publish("running" if changed else None, **payload)
+            if not pending:
+                break
+            # Finite waits let Windows deliver Ctrl+C during long-running jobs.
+            done, _ = wait(pending, timeout=0.25, return_when=FIRST_COMPLETED)
+            changed = bool(done)
+            for future in done:
+                collect(future)
+    except KeyboardInterrupt:
+        stop.set()
+        for future in pending:
+            future.cancel()
+        cancellation.cancel()
+        deadline = time.monotonic() + 6
+        for future in list(pending):
+            if not future.done():
+                try:
+                    future.exception(timeout=max(0, deadline - time.monotonic()))
+                except FutureTimeout:
+                    continue
+            collect(future)
+        for job in jobs:
+            if job["status"] == "queued":
+                job.update(status="skipped")
+            elif job["status"] == "running":
+                job.update(status="cancelled", failure_category="cancelled")
+        counts()
+        payload.update(ok=False, status="cancelled", failure_category="cancelled",
+                       duration_sec=round(time.monotonic() - start, 2))
+        monitor.publish("cancelled", **payload)
+        return payload, 130
+    finally:
+        pool.shutdown(wait=not cancellation.event.is_set(), cancel_futures=True)
+    counts()
+    ok = payload["failed"] == 0
+    status = "success" if ok else "partial_failure" if payload["succeeded"] else "error"
+    payload.update(ok=ok, status=status, duration_sec=round(time.monotonic() - start, 2))
+    monitor.publish("completed" if ok else "error", **payload)
+    return payload, 0 if ok else 1
 
 
-def add_common_exec_flags(subparser: argparse.ArgumentParser, *, is_resume: bool) -> None:
-    subparser.add_argument("--backend", required=True, choices=sorted(BUILT_IN_BACKENDS.keys()))
-    subparser.add_argument(
-        "--cwd",
-        required=True,
-        help="Existing explicit absolute project directory (never relative, root, or $HOME)",
-    )
-    subparser.add_argument(
-        "--spec-file",
-        required=True,
-        help="UTF-8 Execution Spec file path, or '-' to read stdin",
-    )
-    if is_resume:
-        subparser.add_argument("--session-id", required=True, help="Explicit session/conversation ID to resume")
-        subparser.add_argument(
-            "--receipt",
-            default=None,
-            help="Optional prior run receipt JSON path to verify original cwd, permissions, and cost tier",
-        )
-        subparser.add_argument(
-            "--mode",
-            choices=["read-only", "workspace-write"],
-            default=None,
-            help="Workspace permission mode (omit on codex resume, which inherits the original session)",
-        )
-    else:
-        subparser.add_argument(
-            "--mode",
-            choices=["read-only", "workspace-write"],
-            default="read-only",
-            help="Workspace permission mode (default: read-only)",
-        )
+class RunnerParser(argparse.ArgumentParser):
+    def error(self, message: str) -> None:
+        raise GuardrailError(message)
+
+
+def add_dispatch_flags(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--stream-progress", action="store_true", help="Print compact progress to stderr")
+    parser.add_argument("--stream-stderr", dest="stream_progress", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--allow-nested", action="store_true", help="Explicitly allow multi-hop delegation")
+    parser.add_argument("--scratch-dir", help="Parent directory for isolated artifacts")
+    parser.add_argument("--run-dir", "--out-dir", dest="scratch_dir", help=argparse.SUPPRESS)
+    parser.add_argument("--dry-run", action="store_true", help="Validate without creating files or launching workers")
+
+
+def add_common_exec_flags(subparser: argparse.ArgumentParser, action: str) -> None:
+    add_dispatch_flags(subparser)
+    subparser.add_argument("--backend", choices=sorted(BUILT_IN_BACKENDS),
+                           default="codex" if action == "review" else None)
+    subparser.add_argument("--cwd", help="Existing absolute project directory, excluding root and home")
+    spec = subparser.add_mutually_exclusive_group()
+    spec.add_argument("--spec-file", help="UTF-8 file or '-' for stdin")
+    spec.add_argument("--prompt-file", dest="spec_file", help=argparse.SUPPRESS)
+    spec.add_argument("--spec-text", help="Inline execution spec")
+    if action in ("resume", "fork"):
+        subparser.add_argument("--session-id", help="Explicit session/conversation ID")
+        subparser.add_argument("--receipt", help="Fill and verify backend, workspace, ID and permission history")
+    if action == "review":
+        subparser.add_argument("--uncommitted", action="store_true")
+        subparser.add_argument("--base", metavar="BRANCH")
+        subparser.add_argument("--commit", metavar="SHA")
+        subparser.add_argument("--title", help="Review title for --commit")
+    modes = ("read-only", "workspace-write")
+    subparser.add_argument("--mode", choices=modes, default="read-only" if action == "run" else None,
+                           help="Default read-only. Continuations can inherit a receipt mode. Omit on review.")
+    subparser.add_argument("--sandbox", dest="mode", choices=modes, help=argparse.SUPPRESS)
+    subparser.add_argument("--ephemeral", action="store_true", help="Disable session persistence (Codex or Claude)")
+    subparser.add_argument("-i", "--image", action="append", default=[], help="Attach a file (Codex, repeatable)")
+    subparser.add_argument("--codex-approve-for-me", action="store_true", help="Automated review for Codex workspace writes")
+    subparser.add_argument("--max-budget-usd", type=float, help="Positive budget (Claude)")
+    subparser.add_argument("--fallback-model", help="Comma-separated fallback models (Claude)")
+    subparser.add_argument("--claude-restricted", action="store_true", help="Enable Claude restricted mode")
     subparser.add_argument("--add-dir", action="append", default=[], help="Extra authorized absolute directory (repeatable)")
     subparser.add_argument(
         "--worktree",
@@ -1959,7 +1950,7 @@ def add_common_exec_flags(subparser: argparse.ArgumentParser, *, is_resume: bool
         action="store_true",
         help="Required confirmation flag alongside --unsafe-full-access",
     )
-    subparser.add_argument("--output-schema", default=None, help="JSON schema file (codex / antigravity)")
+    subparser.add_argument("--output-schema", default=None, help="JSON schema file (codex / claude / antigravity)")
     subparser.add_argument("--skip-git-repo-check", action="store_true", help="Pass --skip-git-repo-check (codex only)")
     subparser.add_argument(
         "--tools",
@@ -2001,25 +1992,15 @@ def add_common_exec_flags(subparser: argparse.ArgumentParser, *, is_resume: bool
         help="Timeout in seconds for --approval-hook (dsh only; fail-closed on timeout; default: 15)",
     )
     subparser.add_argument(
-        "--stream-stderr",
-        action="store_true",
-        help="Mirror compact live progress lines to stderr during dsh SDK execution (dsh only)",
-    )
-    subparser.add_argument(
         "--dsh-goal",
         action="store_true",
         help="Drive multi-round autonomous completion via DSH native /goal loop (dsh only)",
     )
     subparser.add_argument(
-        "--scratch-dir",
-        default=None,
-        help="Parent directory under which an isolated per-run artifact subdirectory is created",
-    )
-    subparser.add_argument(
         "--timeout",
         type=int,
-        default=600,
-        help="Subprocess timeout in seconds (0 = no timeout / wait until completion; default: 600)",
+        default=1800,
+        help="Timeout in seconds, 0 for unlimited, maximum 365 days (default 1800)",
     )
     subparser.add_argument(
         "--preview-chars",
@@ -2028,15 +2009,11 @@ def add_common_exec_flags(subparser: argparse.ArgumentParser, *, is_resume: bool
         help="Max characters of final_message included in JSON summary (0 = unlimited, default: 1500)",
     )
     subparser.add_argument("--binary", default=None, help="Override CLI binary name or explicit absolute path")
-    subparser.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Validate and print sanitized command JSON without creating files or running",
-    )
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = RunnerParser(
+        allow_abbrev=False,
         prog="delegate.py",
         description="Zero-dependency headless delegation runner for Codex, Claude Code, Antigravity, and DeepSeek Harness CLIs.",
     )
@@ -2044,22 +2021,70 @@ def build_parser() -> argparse.ArgumentParser:
 
     subparsers.add_parser("doctor", help="Read-only probe of installed CLIs and local override paths")
 
-    run_p = subparsers.add_parser("run", help="Launch a fresh headless delegation turn")
-    add_common_exec_flags(run_p, is_resume=False)
+    for action, help_text in (
+        ("run", "Launch a fresh turn"),
+        ("resume", "Continue an existing session"),
+        ("fork", "Branch a Codex or Claude session"),
+        ("review", "Review a diff or a custom prompt with Codex"),
+    ):
+        add_common_exec_flags(subparsers.add_parser(action, help=help_text, allow_abbrev=False), action)
 
-    resume_p = subparsers.add_parser("resume", help="Resume an existing session/conversation for bounded rework")
-    add_common_exec_flags(resume_p, is_resume=True)
+    status = subparsers.add_parser("status", help="Inspect active and recent runs")
+    select = status.add_mutually_exclusive_group()
+    select.add_argument("--run-dir")
+    select.add_argument("--status-file")
+    select.add_argument("--run-id")
+    status.add_argument("--cwd", help="Filter runs by resolved working directory")
+    status.add_argument("--limit", type=int, default=10)
+    status.add_argument("--running-only", action="store_true")
 
+    batch = subparsers.add_parser("batch", help="Preflight and run independent jobs in parallel", allow_abbrev=False)
+    add_dispatch_flags(batch)
+    batch.add_argument("--manifest", required=True, help="JSON file or '-' for stdin")
+    batch.add_argument("--max-concurrency", type=int, help="Override manifest concurrency (default 3)")
+    batch.add_argument("--confirm-unsafe", action="store_true", help="Authorize requested or inherited full access")
+    batch.add_argument("--confirm-high-tier", action="store_true", help="Authorize high-cost jobs")
+    batch.add_argument("--allow-manifest-overrides", action="store_true", help="Allow job binaries, hooks and DSH patches")
+    batch.add_argument("--fail-fast", action="store_true", help="Skip queued jobs after a failure")
+    batch.add_argument("--allow-shared-write-cwd", action="store_true", help="Permit overlapping writable workspaces")
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     _configure_stdio_utf8()
     parser = build_parser()
-    args = parser.parse_args(argv)
-    if args.action == "doctor":
-        return run_doctor()
-    return run_delegate(args)
+    args = None
+    try:
+        args = parser.parse_args(argv)
+        if args.action == "doctor":
+            return run_doctor()
+        if args.action == "status":
+            _emit_json(stream_monitor.read_status(args))
+            return 0
+        check_depth(args)
+        if args.action == "batch":
+            payload, code = run_batch(args, parser)
+        else:
+            plan = prepare_run(args)
+            if args.dry_run:
+                payload, code = plan.preview(), 0
+            else:
+                resolve_dsh_config(plan)
+                payload, code = execute_run(plan)
+    except KeyboardInterrupt:
+        # An interrupt can also arrive during manifest loading or model discovery.
+        payload = {"ok": False, "action": getattr(args, "action", None), "status": "cancelled",
+                   "failure_category": "cancelled"}
+        code = 130
+    except (OSError, ValueError, RuntimeError) as exc:
+        category = getattr(exc, "category", "guardrail_blocked")
+        missing = category == "cli_not_found" and getattr(args, "action", None) != "batch"
+        payload = {"ok": False, "backend": getattr(args, "backend", None),
+                   "action": getattr(args, "action", None), "status": "error" if missing else "blocked",
+                   "failure_category": category, "error": str(exc)}
+        code = 127 if missing else 2
+    _emit_json(payload)
+    return code
 
 
 if __name__ == "__main__":
