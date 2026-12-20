@@ -6,8 +6,9 @@ description: >-
   local custom backends): clarify requirements and write a scoped execution spec in
   the main agent, enforce workspace/sandbox and cost-tier boundaries, dispatch
   single jobs or parallel batches, monitor and resume sessions, verify diffs/tests,
-  handle targeted rework, and deliver results in clear human language. Discussion
-  or configuration alone never authorizes a model call.
+  handle targeted rework, report the backend/model/tier and task purpose used, and
+  deliver results in clear human language. Discussion or configuration alone never
+  authorizes a model call.
 ---
 
 # Delegate Agent Workflow
@@ -69,6 +70,8 @@ Load **only** the reference file for the target backend before constructing the 
 ### Dispatch with the Python 3.10+ standard library runner
 
 Resolve `scripts/delegate.py` relative to this skill. Use `python` on Windows and `python3` on POSIX. Run `doctor` for a local CLI probe. Add `--dry-run` for a sanitized plan with no worker launch or scratch files.
+
+- **Report model, tier, and task purpose**: Whenever dispatching a worker (or starting a parallel `batch`), explicitly tell the user which **backend**, **model**, and **reasoning effort/tier** are being used and **what concrete task** each worker is doing. If `--model` or `--effort` is left unset, state the verified backend default or label it explicitly as `backend default`—never guess or omit it.
 
 ```bash
 runner="$HOME/.agents/skills/delegate-agent/scripts/delegate.py"
@@ -136,4 +139,4 @@ Never forward raw worker logs as the final answer or take a worker's self-report
    - Separate path mismatch, sandbox/permission denial, local proxy/authentication failure, and code/format failure.
    - **Never** silently switch models/backends or automatically retry a failed paid call. Report the root cause and ask the user before any paid retry.
 4. **Human-friendly delivery**:
-   - Summarize what changed (with clickable file links), key technical choices, verification results, and any open items needing the user's decision.
+   - Explicitly report each delegated turn/job's **backend**, **model**, **reasoning effort/tier** (verified default or explicit `backend default` when unset), and **what it was used for**, alongside what changed (with clickable file links), key technical choices, verification results, and any open items needing the user's decision.

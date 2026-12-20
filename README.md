@@ -22,7 +22,7 @@ A lightweight, **single-entry, guardrail-first Agent Skill** with an optional **
 
 **Main Agent Plans, Verifies, and Communicates; Worker Executes Within Scope.**
 
-1. **Authorization, cost & permission ceiling**: Discussion or setup never authorizes a model call. High-consumption reasoning tiers (`xhigh` / `max` / `ultra`) require explicit user confirmation (`--confirm-high-tier`). Execution permission level (`read-only`, `workspace-write`, or full access `--unsafe-full-access --confirm-unsafe`) is chosen by the main agent or by asking the user—and when chosen autonomously, **never exceeds the main agent's own active permission ceiling**. No silent model switching or automatic paid retries.
+1. **Authorization, cost, reporting & permission ceiling**: Discussion or setup never authorizes a model call. High-consumption reasoning tiers (`xhigh` / `max` / `ultra`) require explicit user confirmation (`--confirm-high-tier`). Execution permission level (`read-only`, `workspace-write`, or full access `--unsafe-full-access --confirm-unsafe`) is chosen by the main agent or by asking the user—and when chosen autonomously, **never exceeds the main agent's own active permission ceiling**. No silent model switching or automatic paid retries. On dispatch and delivery, the main agent explicitly reports each worker's backend, concrete model, reasoning tier, and task purpose.
 2. **Progressive disclosure & low token overhead**: Only the `name` + `description` frontmatter stays in ambient context. When triggered, the main agent loads `SKILL.md` plus **only** the single target backend reference.
 3. **Deterministic execution & compact summaries (`scripts/delegate.py`)**: Instead of hand-writing shell pipelines and pulling huge JSON/JSONL logs back into context, the optional zero-dependency Python 3.10+ runner passes UTF-8 specs via stdin/direct `argv` (keeping spec prose out of shell interpolation), blocks unsafe directories (relative paths, drive roots, `$HOME`), resolves binaries from trusted `PATH` directories only, terminates the full process tree on timeout, fails closed on broken structured envelopes, extracts `session_id` / `conversation_id`, and returns a compact JSON summary with isolated per-run artifact paths.
 4. **Stateful multi-turn rework**: When independent verification (`git diff`, tests, lints) finds bounded issues, resume the exact worker session by ID rather than starting from scratch.
@@ -185,6 +185,8 @@ Each worker streams raw logs into an isolated per-run scratch subdirectory and p
   "activity_summary": {"event_count": 1, "command_count": 0, "files_changed": [], "files_changed_count": 0},
   "cwd": "/abs/path/to/repo",
   "resolved_binary": "/usr/local/bin/agy",
+  "model": null,
+  "effort": null,
   "mode": "workspace-write",
   "requested_mode": "workspace-write",
   "backend_permission_mode": "accept-edits",

@@ -2580,6 +2580,35 @@ sys.stdout.buffer.write(b'{"type":"item.completed","item":{"type":"agent_message
         stream_monitor.register(dict(run_id="ok", artifacts={}))
         self.assertEqual(stream_monitor.recent_runs()[0]["run_id"], "ok")
 
+    def test_summary_reports_model_and_effort(self):
+        dry = self._dry(self._args("codex") + ["--model", "gpt-5.4", "--effort", "medium"])
+        self.assertEqual(dry["model"], "gpt-5.4")
+        self.assertEqual(dry["effort"], "medium")
+        default_dry = self._dry(self._args("codex"))
+        self.assertIsNone(default_dry["model"])
+        self.assertIsNone(default_dry["effort"])
+        fake = self._mock_streaming(
+            stdout_text=json.dumps({"type": "thread.started", "thread_id": self.SID}),
+            final_file_text="done",
+        )
+        with mock.patch.object(delegate, "_run_subprocess_streaming", side_effect=fake):
+            code, run_body = self._run_cli(self._args("codex") + ["--model", "gpt-5.4", "--effort", "high"])
+            self.assertEqual(code, 0)
+            self.assertEqual(run_body["model"], "gpt-5.4")
+            self.assertEqual(run_body["effort"], "high")
+            r_code, resume_body = self._run_cli(["resume", "--receipt", run_body["artifacts"]["receipt"], "--spec-text", "next"])
+            self.assertEqual(r_code, 0)
+            self.assertEqual(resume_body["model"], "gpt-5.4")
+            self.assertEqual(resume_body["effort"], "high")
+            b_code, batch_body = self._batch([
+                self._job(id="explicit", model="gpt-5.4", effort="low"),
+                self._job(id="defaults"),
+            ])
+            self.assertEqual(b_code, 0)
+            by_id = {job["id"]: job for job in batch_body["jobs"]}
+            self.assertEqual((by_id["explicit"]["model"], by_id["explicit"]["effort"]), ("gpt-5.4", "low"))
+            self.assertEqual((by_id["defaults"]["model"], by_id["defaults"]["effort"]), (None, None))
+
 
 if __name__ == "__main__":
     unittest.main()

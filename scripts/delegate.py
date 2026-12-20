@@ -1386,7 +1386,8 @@ class RunPlan:
 
     def metadata(self) -> dict:
         return dict(run_id=self.run_id, backend=self.args.backend, action=self.args.action, cwd=str(self.cwd),
-                    resolved_binary=self.executable, mode=self.permissions["effective_mode"],
+                    resolved_binary=self.executable, model=self.model, effort=self.effort,
+                    mode=self.permissions["effective_mode"],
                     **{k: v for k, v in self.permissions.items() if k != "effective_mode"},
                     ephemeral=self.args.ephemeral, codex_approve_for_me=self.args.codex_approve_for_me,
                     skip_git_repo_check=self.args.skip_git_repo_check)
@@ -1783,6 +1784,7 @@ def run_batch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> tupl
         return dict(payload, ok=False, status="error", failure_category="artifact_io_error", error=str(exc)), 1
 
     jobs = [dict(id=name, backend=plan.args.backend, action=plan.args.action, run_id=plan.run_id,
+                 model=plan.model, effort=plan.effort,
                  ok=False, status="queued", session_id=None, duration_sec=0, resumable=False, artifacts={},
                  final_message_preview="") for name, plan in plans.items()]
     monitor = stream_monitor.Heartbeat(batch_id, "batch", "batch", Path.cwd(), artifacts)

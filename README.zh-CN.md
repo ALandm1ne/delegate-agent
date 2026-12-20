@@ -22,7 +22,7 @@
 
 **主 Agent 负责规划、验收与人话交付；Worker 在显式边界内执行。**
 
-1. **授权、成本护栏与权限上限**：单纯讨论或配置绝不授权模型调用；升级到高消耗推理档位（`xhigh` / `max` / `ultra`）必须获得用户明确确认（`--confirm-high-tier`）；执行权限级别（`read-only`、`workspace-write` 或完全权限 `--unsafe-full-access --confirm-unsafe`）由主 Agent 按任务决定或询问用户，**主 Agent 自行决定时默认不超过主 Agent 自身的当前权限级别**。禁止静默换模型或自动重试付费调用。
+1. **授权、成本护栏、透明汇报与权限上限**：单纯讨论或配置绝不授权模型调用；升级到高消耗推理档位（`xhigh` / `max` / `ultra`）必须获得用户明确确认（`--confirm-high-tier`）；执行权限级别（`read-only`、`workspace-write` 或完全权限 `--unsafe-full-access --confirm-unsafe`）由主 Agent 按任务决定或询问用户，**主 Agent 自行决定时默认不超过主 Agent 自身的当前权限级别**。禁止静默换模型或自动重试付费调用；派发与交付时须向用户明确汇报每个任务使用的后端、具体模型、推理档位及具体做什么。
 2. **渐进披露与低 Token 消耗**：未触发时只常驻 `name` + `description`；触发后只读 `SKILL.md` 和目标后端那 1 份参考手册。
 3. **确定性护栏与精简摘要（`scripts/delegate.py`）**：零外部依赖（仅 Python 3.10+ 标准库）。通过 stdin 或直接 `argv` 传递 UTF-8 Execution Spec（避免正文进入 shell 插值），拦截相对路径/根目录/`$HOME`，仅从受信任 `PATH` 解析 CLI，超时自动清理整棵进程树，对损坏的结构化输出 fail-closed，提取 `session_id` / `conversation_id` 并按次隔离日志目录，只向主 Agent 输出精简 JSON 摘要。
 4. **有状态多轮返工**：主 Agent 独立核验 `git diff` 与测试后，如发现授权范围内的小缺陷，按显式 `session_id` 续接原会话返工，而非推倒重来。
@@ -185,6 +185,8 @@ python3 "$DELEGATE_PY" batch --manifest jobs.json --fail-fast --stream-progress
   "activity_summary": {"event_count": 1, "command_count": 0, "files_changed": [], "files_changed_count": 0},
   "cwd": "/abs/path/to/repo",
   "resolved_binary": "/usr/local/bin/agy",
+  "model": null,
+  "effort": null,
   "mode": "workspace-write",
   "requested_mode": "workspace-write",
   "backend_permission_mode": "accept-edits",
