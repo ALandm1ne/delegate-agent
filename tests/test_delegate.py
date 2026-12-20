@@ -2596,7 +2596,10 @@ sys.stdout.buffer.write(b'{"type":"item.completed","item":{"type":"agent_message
             self.assertEqual(code, 0)
             self.assertEqual(run_body["model"], "gpt-5.4")
             self.assertEqual(run_body["effort"], "high")
-            r_code, resume_body = self._run_cli(["resume", "--receipt", run_body["artifacts"]["receipt"], "--spec-text", "next"])
+            r_code, resume_body = self._run_cli([
+                "resume", "--receipt", run_body["artifacts"]["receipt"], "--spec-text", "next",
+                "--scratch-dir", str(self.tmp_path), "--binary", sys.executable,
+            ])
             self.assertEqual(r_code, 0)
             self.assertEqual(resume_body["model"], "gpt-5.4")
             self.assertEqual(resume_body["effort"], "high")
