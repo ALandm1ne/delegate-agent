@@ -1,5 +1,7 @@
 # delegate-agent
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](./LICENSE)
+
 [简体中文](./README.zh-CN.md)
 
 A lightweight, **single-entry, guardrail-first Agent Skill** with an optional **zero-dependency Python runner** for bidirectional, user-authorized task delegation across local coding agent CLIs:
@@ -252,4 +254,4 @@ The suite uses mocks and local subprocesses. It runs offline without model calls
 
 ## License
 
-[MIT](./LICENSE)
+[MITNC-1.0](./LICENSE) (`LicenseRef-MITNC-1.0`)

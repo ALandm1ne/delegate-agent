@@ -1,5 +1,7 @@
 # delegate-agent
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](./LICENSE)
+
 [English](./README.md)
 
 一个**单入口、强护栏、低 Token 消耗**的轻量跨客户端 **Agent Skill**，附带可选的**零依赖 Python 执行器**，用于在本机多个编码 Agent CLI 之间进行双向、经用户授权的任务委派：
@@ -250,6 +252,6 @@ python3 -B -m unittest discover -s tests -v
 
 全部测试离线运行（mock 与本地子进程），不发起网络或模型调用。
 
-## 开源协议
+## 许可协议
 
-[MIT](./LICENSE)
+[MITNC-1.0](./LICENSE) (`LicenseRef-MITNC-1.0`)
